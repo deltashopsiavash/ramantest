@@ -2,7 +2,7 @@
 """Independent Persian trial subscription bot for PasarGuard."""
 import os, sys, json, sqlite3, time, re, secrets, ipaddress, logging, tempfile, hashlib, base64
 from cryptography.fernet import Fernet, InvalidToken
-import requests, threading
+import requests, threading, ssl, socket, http.client
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, timedelta
@@ -10,7 +10,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
@@ -23,11 +23,72 @@ class Fault(Exception):
         super().__init__(detail or ("HTTP " + str(status) if status else "connection failure"))
 class Invalid(Exception): pass
 class RemarkConflict(Exception): pass
+class PinRequired(Exception):
+    def __init__(self,pin): self.pin=pin
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs): return None
 opener = build_opener(NoRedirect())
 _connections=threading.local()
-def http(url, method="GET", data=None, form=False, headers=None, timeout=15):
+def tls_probe(base):
+    u=urlsplit(base)
+    host,port=u.hostname,u.port or 443
+    def connect(context):
+        with socket.create_connection((host,port),timeout=4) as raw:
+            with context.wrap_socket(raw,server_hostname=host) as tls:
+                return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+    try:
+        connect(ssl.create_default_context())
+        return base,None
+    except ssl.SSLCertVerificationError:
+        # Discovery never sends credentials; require an independently verified pin.
+        context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname=False
+        context.verify_mode=ssl.CERT_NONE
+        try: return base,connect(context)
+        except OSError: raise Fault(0,"گواهی TLS پنل دریافت نشد.") from None
+    except (OSError,ssl.SSLError):
+        # Only fall back after an unauthenticated HTTP response from the API.
+        plain=urlunsplit(("http",u.netloc,"","",""))
+        for path in ("/api/admin/token","/dashboard/api/admin/token"):
+            try: http(plain+path)
+            except Fault as e:
+                if e.status in (401,403,405): return plain,None
+                if e.status in (404,502): continue
+                raise
+            else: return plain,None
+        raise Fault(0,"ارتباط HTTP یا HTTPS با API پنل تأیید نشد.")
+
+def pinned_http(url,method,data,form,headers,pin):
+    u=urlsplit(url)
+    if u.scheme!="https" or not re.fullmatch(r"[a-f0-9]{64}",pin):
+        raise Fault(0,"تنظیم گواهی پنل نامعتبر است.")
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname=False
+    ctx.verify_mode=ssl.CERT_NONE
+    conn=http.client.HTTPSConnection(u.hostname,u.port or 443,timeout=4,context=ctx)
+    try:
+        conn.connect()
+        actual=hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+        if not secrets.compare_digest(actual,pin):
+            raise Fault(0,"اثر انگشت گواهی پنل تغییر کرده است؛ قبل از ارسال رمز، گواهی جدید را بررسی و سرور را مجدداً ثبت کنید.")
+        conn.sock.settimeout(7)
+        h={"Accept":"application/json",**(headers or {})}
+        body=None
+        if data is not None:
+            h["Content-Type"]="application/x-www-form-urlencoded" if form else "application/json"
+            body=(urlencode(data) if form else json.dumps(data)).encode()
+        conn.request(method,urlunsplit(("","",u.path or "/",u.query,"")),body=body,headers=h)
+        response=conn.getresponse()
+        if not 200<=response.status<300: raise Fault(response.status,"پنل "+u.netloc+" HTTP "+str(response.status))
+        raw=response.read(8*1024*1024)
+        try: return json.loads(raw) if raw else {}
+        except ValueError: raise Fault(502,"پاسخ JSON پنل معتبر نیست.") from None
+    except (OSError,http.client.HTTPException):
+        raise Fault(0,"ارتباط HTTPS با پنل "+u.netloc+" برقرار نشد.") from None
+    finally: conn.close()
+
+def http(url, method="GET", data=None, form=False, headers=None, timeout=15,pin=None):
+    if pin: return pinned_http(url,method,data,form,headers,pin)
     # Reuse TCP/TLS for Telegram; panel IP traffic must not use a system proxy.
     telegram=urlsplit(url).hostname=="api.telegram.org"
     if not hasattr(_connections,"sessions"): _connections.sessions={}
@@ -112,12 +173,13 @@ class Panel:
     def __init__(self, row):
         self.s = dict(row); self.token=None
         self.base=self.s.get("api") or self.s["base"]
+        self.pin=self.s.get("tls_pin") or None
     def login(self, discover=False):
         candidates=[self.base]
         if discover: candidates=list(dict.fromkeys([self.s["base"],self.s["base"]+"/dashboard"]))
         for base in candidates:
             try:
-                r=http(base+"/api/admin/token","POST",{"username":self.s["login"],"password":self.s["password"]},True)
+                r=http(base+"/api/admin/token","POST",{"username":self.s["login"],"password":self.s["password"]},True,pin=self.pin)
                 if not isinstance(r,dict) or not r.get("access_token"): raise Fault(502)
                 self.token=r["access_token"]; self.base=base; return
             except Fault as e:
@@ -126,11 +188,11 @@ class Panel:
         raise Fault(404,"مسیر API ورود پنل پیدا نشد؛ IP، پورت و نسخه پنل را بررسی کنید.")
     def call(self,path,method="GET",data=None):
         if not self.token: self.login()
-        try: return http(self.base+path,method,data,headers={"Authorization":"Bearer "+self.token})
+        try: return http(self.base+path,method,data,headers={"Authorization":"Bearer "+self.token},pin=self.pin)
         except Fault as e:
             if e.status!=401: raise
             self.login()
-            return http(self.base+path,method,data,headers={"Authorization":"Bearer "+self.token})
+            return http(self.base+path,method,data,headers={"Authorization":"Bearer "+self.token},pin=self.pin)
     def groups(self):
         out=[]; offset=0
         while True:
@@ -181,12 +243,18 @@ CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, body TEXT NOT NULL, next INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0);
 """
+def migrate(d):
+    if "tls_pin" not in {r[1] for r in d.execute("PRAGMA table_info(servers)")}:
+        d.execute("ALTER TABLE servers ADD COLUMN tls_pin TEXT")
+        d.commit()
+
 def open_db(path):
     d=sqlite3.connect(path)
     d.row_factory=sqlite3.Row
     d.execute("PRAGMA journal_mode=WAL")
     d.execute("PRAGMA foreign_keys=ON")
     d.executescript(SCHEMA)
+    migrate(d)
     return d
 
 def reserve(d, uid, pid):
@@ -302,6 +370,7 @@ class Bot:
                 pre=os.path.join(folder,"before-restore-"+secrets.token_hex(6)+".sqlite3")
                 with sqlite3.connect(pre) as dest: self.db.backup(dest)
                 source.backup(self.db)
+                migrate(self.db)
                 with self.db:
                     self.db.execute("DELETE FROM outbox")
                     self.db.execute("INSERT OR REPLACE INTO kv(k,v) VALUES('offset',?)",(offset,))
@@ -379,9 +448,15 @@ class Bot:
         if r:
             self.inflight=(r,self.delivery.submit(self.send,r["uid"],r["body"]))
     def login_panel(self,s):
-        panel=Panel(s)
+        if s.get("tls_pin"):
+            base="https://"+urlsplit(s["base"]).netloc
+            pin=s["tls_pin"]
+        else:
+            base,pin=tls_probe("https://"+urlsplit(s["base"]).netloc)
+            if pin: raise PinRequired(pin)
+        panel=Panel({**s,"base":base,"api":base,"tls_pin":pin})
         panel.login(discover=True)
-        return panel.base
+        return base,panel.base,pin
     def finish_logins(self):
         for uid,(wizard,s,future) in list(self.pending_logins.items()):
             if not future.done(): continue
@@ -389,7 +464,9 @@ class Bot:
             if not self.is_admin(uid) or self.wizards.get(uid) is not wizard: continue
             self.actor=uid
             try:
-                base=future.result()
+                base,api,pin=future.result()
+            except PinRequired as e:
+                self.ask("tls_confirm","پنل روی HTTPS است اما گواهی برای IP معتبر نیست.\nSHA-256:\n"+e.pin+"\nاثر انگشت را مستقیماً روی سرور پنل بررسی کنید. اگر یکسان است، همان اثر انگشت را اینجا ارسال کنید. رمز قبل از این تأیید به پنل ارسال نشده است.",server=s,pin=e.pin)
             except Fault as e:
                 if e.status in (401,403):
                     self.send(uid,"ورود پنل رد شد؛ نام کاربری یا رمز عبور را بررسی کنید. رمز را دوباره بفرستید یا لغو کنید.")
@@ -398,7 +475,7 @@ class Bot:
             except Exception:
                 self.send(uid,"خطای بررسی پنل؛ دوباره تلاش کنید.")
             else:
-                self.write("INSERT INTO servers(base,api,domain,login,password) VALUES(?,?,?,?,?)",(s["base"],base,s["domain"],s["login"],s["password"]))
+                self.write("INSERT INTO servers(base,api,domain,login,password,tls_pin) VALUES(?,?,?,?,?,?)",(base,api,s["domain"],s["login"],s["password"],pin))
                 self.wizard=None
                 self.send(uid,"✅ سرور ثبت شد و ورود API تأیید شد.")
                 self.servers()
@@ -610,9 +687,19 @@ class Bot:
         if step=="ip": return self.ask("domain","دامنه لینک ساب را بدون پورت و بدون https:// وارد کنید.",base=ip_base(text))
         if step=="domain": return self.ask("login","نام کاربری پنل را وارد کنید.",base=w["base"],domain=domain(text))
         if step=="login": return self.ask("password","رمز عبور پنل را وارد کنید. تلاش می‌شود پیام رمز حذف شود.",base=w["base"],domain=w["domain"],login=text)
+        if step=="tls_confirm":
+            supplied=text.lower().replace(":","").replace(" ","")
+            if not secrets.compare_digest(supplied,w["pin"]): raise Invalid("اثر انگشت مطابقت ندارد؛ دوباره بررسی کنید یا لغو کنید.")
+            s={**w["server"],"tls_pin":w["pin"]}
+            # Return to password step on failed authentication; never persist the password until success.
+            w={"step":"password","base":s["base"],"domain":s["domain"],"login":s["login"],"tls_pin":s["tls_pin"]}
+            self.wizard=w
+            self.pending_logins[uid]=(w,s,self.panel_workers.submit(self.login_panel,s))
+            return self.send(uid,"🔄 در حال بررسی ورود امن به پنل...",one([("❌ لغو","a:home")]))
         if step=="password":
             self.ack.submit(self.delete_password_message,uid,m["message_id"])
             s={k:w[k] for k in ("base","domain","login")}; s["password"]=text
+            if w.get("tls_pin"): s["tls_pin"]=w["tls_pin"]
             if uid in self.pending_logins:
                 return self.send(uid,"بررسی قبلی هنوز در حال انجام است.")
             self.pending_logins[uid]=(w,s,self.panel_workers.submit(self.login_panel,s))
