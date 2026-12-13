@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Independent Persian trial subscription bot for PasarGuard."""
-import os, sys, json, sqlite3, time, re, secrets, ipaddress, logging
+import os, sys, json, sqlite3, time, re, secrets, ipaddress, logging, tempfile, hashlib, base64
+from cryptography.fernet import Fernet, InvalidToken
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, timedelta
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+BACKUP_LIMIT = 19 * 1024 * 1024
+BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
 CONFIG = os.environ.get("RAMAN_CONFIG", "/etc/ramantest/config.json")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -17,6 +20,7 @@ class Fault(Exception):
         self.status = status
         super().__init__("HTTP " + str(status) if status else "connection failure")
 class Invalid(Exception): pass
+class RemarkConflict(Exception): pass
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs): return None
 opener = build_opener(NoRedirect())
@@ -121,6 +125,7 @@ class Panel:
     def provision(self, payload):
         name=payload["username"]
         r=self.lookup(name)
+        if r is not None and r.get("note") != payload.get("note") and re.fullmatch(r"[0-9]{5}",name): raise RemarkConflict()
         if r is None:
             try: r=self.call("/api/user","POST",payload)
             except Fault as e:
@@ -128,6 +133,7 @@ class Panel:
                 else: raise
         if not isinstance(r,dict) or r.get("username")!=name: raise Fault(502)
         if not r.get("subscription_url"): r=self.lookup(name) or r
+        if re.fullmatch(r"[0-9]{5}",name) and r.get("note") != payload.get("note"): raise RemarkConflict()
         if int(r.get("data_limit") or 0)!=payload["data_limit"]: raise Invalid("حجم برگشتی پنل با پلن یکسان نیست؛ مدیر بررسی کند.")
         exp=r.get("expire")
         try:
@@ -144,6 +150,7 @@ CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTE
 CREATE INDEX IF NOT EXISTS claims_count ON claims(uid,plan,epoch,status);
 CREATE TABLE IF NOT EXISTS buttons(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, body TEXT NOT NULL, next INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0);
 """
 def open_db(path):
@@ -168,8 +175,13 @@ def reserve(d, uid, pid):
         if cap!=-1 and used>=cap:
             last=d.execute("SELECT * FROM claims WHERE uid=? AND plan=? AND epoch=? AND status='done' ORDER BY id DESC LIMIT 1",(uid,pid,user["epoch"])).fetchone()
             return last if last else None
-        name="test_"+str(uid)+"_"+secrets.token_hex(5)
-        payload={"username":name,"status":"active","expire":int(time.time())+p["days"]*86400,"data_limit":p["bytes"],"data_limit_reset_strategy":"no_reset","group_ids":json.loads(p["groups"]),"note":"Telegram trial "+str(uid)}
+        occupied={r[0] for r in d.execute("SELECT remark FROM claims WHERE length(remark)=5")}
+        if len(occupied)>=90000: raise Invalid("ظرفیت ریمارک پنج رقمی پر شده؛ به مدیر اطلاع دهید.")
+        start=secrets.randbelow(90000)
+        for i in range(90000):
+            name=str(10000+(start+i)%90000)
+            if name not in occupied: break
+        payload={"username":name,"status":"active","expire":int(time.time())+p["days"]*86400,"data_limit":p["bytes"],"data_limit_reset_strategy":"no_reset","group_ids":json.loads(p["groups"]),"note":"Telegram trial "+str(uid)+" "+secrets.token_hex(16)}
         cur=d.execute("INSERT INTO claims(uid,plan,epoch,remark,payload,server,title,status,created) VALUES(?,?,?,?,?,?,?,'pending',?)",(uid,pid,user["epoch"],name,json.dumps(payload),p["server"],p["title"],int(time.time())))
         return d.execute("SELECT * FROM claims WHERE id=?",(cur.lastrowid,)).fetchone()
 
@@ -179,8 +191,125 @@ def one(items): return [[x] for x in items]
 BACK=[("🔙 بازگشت","a:home")]
 class Bot:
     def __init__(self,cfg,db):
-        self.cfg=cfg; self.db=db; self.admin=int(cfg["admin_id"]); self.wizard=None
+        self.cfg=cfg; self.db=db; self.owner=int(cfg["admin_id"]); self.actor=self.owner; self.wizards={}
         self.url="https://api.telegram.org/bot"+cfg["token"]+"/"
+    @property
+    def admin(self): return self.actor
+    @property
+    def wizard(self): return self.wizards.get(self.actor)
+    @wizard.setter
+    def wizard(self,value):
+        if value is None: self.wizards.pop(self.actor,None)
+        else: self.wizards[self.actor]=value
+    def admin_ids(self):
+        return sorted({self.owner,*[r["id"] for r in self.q("SELECT id FROM admins")]})
+    def is_admin(self,uid):
+        return uid==self.owner or self.row("SELECT 1 FROM admins WHERE id=?",(uid,)) is not None
+    def get(self,k,default=""):
+        r=self.row("SELECT v FROM kv WHERE k=?",(k,))
+        return r["v"] if r else default
+    def put(self,k,v):
+        self.write("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",(k,str(v)))
+    def report(self,body):
+        self.db.executemany("INSERT INTO outbox(uid,body) VALUES(?,?)",[(uid,body) for uid in self.admin_ids()])
+    def cipher(self):
+        key=hashlib.sha256(b"raman-backup-v1\0"+self.cfg["token"].encode()).digest()
+        return Fernet(base64.urlsafe_b64encode(key))
+    def backup_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=os.path.join(tmp,"snapshot.sqlite3")
+            with sqlite3.connect(path) as dest:
+                self.db.backup(dest)
+            if os.path.getsize(path)>13*1024*1024: raise Invalid("حجم دیتابیس برای بازیابی تلگرامی بیش از حد مجاز است.")
+            with open(path,"rb") as f: data=BACKUP_MAGIC+self.cipher().encrypt(f.read())
+        if len(data)>BACKUP_LIMIT: raise Invalid("حجم بکاپ بیش از حد مجاز است.")
+        return data
+    def send_document(self,uid,data):
+        boundary=secrets.token_hex(24)
+        filename="ramantest-"+datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")+".raman"
+        head=("--"+boundary+"\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n"+str(uid)+"\r\n--"+boundary+"\r\nContent-Disposition: form-data; name=\"document\"; filename=\""+filename+"\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
+        tail=("\r\n--"+boundary+"--\r\n").encode()
+        try:
+            req=Request(self.url+"sendDocument",data=head+data+tail,headers={"Content-Type":"multipart/form-data; boundary="+boundary},method="POST")
+            with opener.open(req,timeout=60) as f: r=json.load(f)
+            if not r.get("ok"): raise Fault(502)
+        except HTTPError as e: raise Fault(e.code) from None
+        except (OSError,ValueError): raise Fault() from None
+    def download_backup(self,doc):
+        if not doc.get("file_id") or int(doc.get("file_size",BACKUP_LIMIT+1))>BACKUP_LIMIT: raise Invalid("فایل بکاپ معتبر و کوچک‌تر از ۱۹ مگابایت ارسال کنید.")
+        info=self.tg("getFile",file_id=doc["file_id"])
+        path=info.get("file_path","")
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+",path) or ".." in path or path.startswith("/"): raise Invalid("مسیر فایل نامعتبر است.")
+        try:
+            url="https://api.telegram.org/file/bot"+self.cfg["token"]+"/"+path
+            with opener.open(url,timeout=60) as f: data=f.read(BACKUP_LIMIT+1)
+        except (OSError,HTTPError): raise Fault() from None
+        if len(data)>BACKUP_LIMIT: raise Invalid("فایل بزرگ‌تر از حد مجاز است.")
+        return data
+    def restore_bytes(self,data):
+        if len(data)>BACKUP_LIMIT or not data.startswith(BACKUP_MAGIC): raise Invalid("فرمت فایل بکاپ معتبر نیست.")
+        try: raw=self.cipher().decrypt(data[len(BACKUP_MAGIC):])
+        except InvalidToken: raise Invalid("بکاپ نامعتبر است یا با توکن همین ربات ساخته نشده است.")
+        if not raw.startswith(b"SQLite format 3\x00"): raise Invalid("دیتابیس بکاپ معتبر نیست.")
+        with tempfile.TemporaryDirectory() as tmp:
+            path=os.path.join(tmp,"restore.sqlite3")
+            with open(path,"wb") as f: f.write(raw)
+            source=sqlite3.connect(path)
+            try:
+                source.execute("PRAGMA trusted_schema=OFF")
+                if source.execute("PRAGMA integrity_check").fetchone()[0]!="ok": raise Invalid("دیتابیس بکاپ خراب است.")
+                expected={"users","servers","plans","claims","buttons","kv","outbox","admins"}
+                actual={r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not expected.issubset(actual): raise Invalid("ساختار بکاپ با این نسخه سازگار نیست.")
+                if source.execute("PRAGMA foreign_key_check").fetchone(): raise Invalid("ارتباط جداول بکاپ معتبر نیست.")
+                offset=self.get("offset","0")
+                # Save a local pre-restore snapshot for emergency recovery.
+                folder=os.environ.get("RAMAN_DATA",ROOT)
+                os.makedirs(folder,mode=0o700,exist_ok=True)
+                pre=os.path.join(folder,"before-restore-"+secrets.token_hex(6)+".sqlite3")
+                with sqlite3.connect(pre) as dest: self.db.backup(dest)
+                source.backup(self.db)
+                with self.db:
+                    self.db.execute("DELETE FROM outbox")
+                    self.db.execute("INSERT OR REPLACE INTO kv(k,v) VALUES('offset',?)",(offset,))
+                    self.db.execute("INSERT OR REPLACE INTO kv(k,v) VALUES('backup_last',?)",(str(int(time.time())),))
+                    self.db.execute("UPDATE users SET blocked=0 WHERE id=?",(self.owner,))
+                self.wizards.clear()
+            except sqlite3.Error: raise Invalid("فایل دیتابیس قابل بازیابی نیست.") from None
+            finally: source.close()
+    def backup_menu(self):
+        self.wizard=None
+        n=int(self.get("backup_minutes","0"))
+        status=("فعال؛ هر "+str(n)+" دقیقه") if n else "غیرفعال"
+        self.send(self.admin,"💾 بکاپ\nوضعیت خودکار: "+status+"\nفایل رمزگذاری شده فقط با توکن همین ربات قابل بازیابی است.",one([("⏱ تنظیم بکاپ خودکار","a:backupauto"),("♻️ بازگردانی بکاپ","a:restore"),("📥 بکاپ دستی همین الان","a:backupnow"),BACK[0]]))
+    def auto_backup(self):
+        n=int(self.get("backup_minutes","0"))
+        now=int(time.time())
+        if not n or now<int(self.get("backup_last","0"))+n*60 or now<int(self.get("backup_retry","0")): return
+        try: data=self.backup_bytes()
+        except Exception as e:
+            self.put("backup_retry",now+300)
+            with self.db: self.report("⚠️ تهیه بکاپ خودکار ناموفق بود.")
+            log.warning("Backup creation failed: %s",type(e).__name__)
+            return
+        sent=0
+        for uid in self.admin_ids():
+            try: self.send_document(uid,data); sent+=1
+            except Fault: log.warning("Backup delivery failed for admin %s",uid)
+        if sent:
+            self.put("backup_last",now)
+            if sent<len(self.admin_ids()):
+                with self.db: self.report("⚠️ بکاپ خودکار برای بعضی ادمین‌ها ارسال نشد؛ باید /start زده باشند.")
+        else: self.put("backup_retry",now+300)
+    def admin_menu(self,page=0):
+        self.wizard=None
+        ids=[uid for uid in self.admin_ids() if uid!=self.owner]
+        rows=one([("➕ افزودن ادمین","a:addadmin")]+[("🗑 حذف "+str(uid),"a:deladmin:"+str(uid)) for uid in ids[page*20:(page+1)*20]])
+        nav=[]
+        if page>0: nav.append(("قبلی","a:admins:"+str(page-1)))
+        if (page+1)*20<len(ids): nav.append(("بعدی","a:admins:"+str(page+1)))
+        if nav: rows.append(nav)
+        self.send(self.admin,"👮 ادمین‌ها\nمدیر اصلی: "+str(self.owner)+"\nتعداد ادمین‌های اضافی: "+str(len(ids))+"\nهمه ادمین‌ها دسترسی کامل دارند؛ مدیر اصلی قابل حذف نیست.",rows+one(BACK))
     def tg(self,method,**kw):
         r=http(self.url+method,"POST",kw,timeout=45 if method=="getUpdates" else 15)
         if not isinstance(r,dict) or not r.get("ok"): raise Fault(502)
@@ -208,8 +337,8 @@ class Bot:
         uid=u["id"]; un=u.get("username",""); name=u.get("first_name","")+" "+u.get("last_name","")
         with self.db:
             cur=self.db.execute("INSERT OR IGNORE INTO users(id,username,name) VALUES(?,?,?)",(uid,un,name.strip()))
-            if cur.rowcount and uid!=self.admin:
-                self.db.execute("INSERT INTO outbox(uid,body) VALUES(?,?)",(self.admin,"👤 کاربر جدید وارد ربات شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+("@"+un if un else "ندارد")))
+            if cur.rowcount and not self.is_admin(uid):
+                self.report("👤 کاربر جدید وارد ربات شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+("@"+un if un else "ندارد"))
             self.db.execute("UPDATE users SET username=?,name=? WHERE id=?",(un,name.strip(),uid))
     def home(self,uid,page=0):
         page=max(0,page)
@@ -220,11 +349,11 @@ class Bot:
         if page: nav.append(("قبلی","h:"+str(page-1)))
         if (page+1)*20<total: nav.append(("بعدی","h:"+str(page+1)))
         if nav: rows.append(nav)
-        if uid==self.admin: rows+=one([("⚙️ مدیریت","a:home")])
-        self.send(uid,"به ربات خوش آمدید 🌱\nگزینه مورد نظر را انتخاب کنید.",rows)
+        if self.is_admin(uid): rows+=one([("⚙️ مدیریت","a:home")])
+        self.send(uid,self.get("welcome","به ربات خوش آمدید 🌱\nگزینه مورد نظر را انتخاب کنید."),rows)
     def admin_home(self):
         self.wizard=None
-        self.send(self.admin,"⚙️ پنل مدیریت",one([("🖥 تنظیمات سرور","a:servers"),("🔘 مدیریت دکمه‌ها","a:buttons"),("👥 کاربران","a:users:0"),("📢 پیام همگانی","a:broadcast"),("🔙 منوی اصلی","home")]))
+        self.send(self.admin,"⚙️ پنل مدیریت",one([("🖥 تنظیمات سرور","a:servers"),("🔘 مدیریت دکمه‌ها","a:buttons"),("👥 کاربران","a:users:0"),("📢 پیام همگانی","a:broadcast"),("💾 بکاپ","a:backup"),("👮 ادمین","a:admins"),("🔙 منوی اصلی","home")]))
     def servers(self):
         self.wizard=None
         self.send(self.admin,"تنظیمات سرور",one([("➕ افزودن سرور","a:addserver"),("➕ افزودن پلن","a:addplan"),("📋 پلن‌های اضافه‌شده","a:plans"),("🔄 ریست تمامی کاربران","a:resetall"),("🖥 سرورهای ثبت‌شده","a:serverlist"),BACK[0]]))
@@ -239,7 +368,7 @@ class Bot:
         page=max(0,page)
         custom=self.q("SELECT * FROM buttons ORDER BY id LIMIT 20 OFFSET ?",(page*20,))
         total=self.row("SELECT count(*) n FROM buttons")["n"]
-        rows=one([("➕ افزودن دکمه","a:addbutton")]+[("🗑 "+r["title"],"a:delbutton:"+str(r["id"])) for r in custom])
+        rows=one([("✏️ تغییر متن استارت","a:welcome"),("➕ افزودن دکمه","a:addbutton")]+[("🗑 "+r["title"],"a:delbutton:"+str(r["id"])) for r in custom])
         nav=[]
         if page: nav.append(("قبلی","a:buttons:"+str(page-1)))
         if (page+1)*20<total: nav.append(("بعدی","a:buttons:"+str(page+1)))
@@ -270,25 +399,31 @@ class Bot:
         rows=self.q("SELECT * FROM plans WHERE active=1 ORDER BY id")
         if not rows: return self.send(uid,"در حال حاضر اشتراک تست فعال نیست.")
         self.send(uid,"پلن تست رایگان را انتخاب کنید.",one([(r["title"]+" | "+size(r["bytes"])+" | "+str(r["days"])+" روز","claim:"+str(r["id"])) for r in rows]+[("🔙 بازگشت","home")]))
-    def claim(self,uid,pid):
+    def claim(self,uid,pid,retries=0):
         c=reserve(self.db,uid,pid)
         if c is None: return self.send(uid,"سهمیه شما تمام شده است.")
         if c["status"]=="done":
             return self.send(uid,"سهمیه این پلن تمام شده است. آخرین لینک ثبت‌شده:\n"+c["link"])
         p=json.loads(c["payload"]); s=self.row("SELECT * FROM servers WHERE id=?",(c["server"],))
         try: link=Panel(s).provision(p)
+        except RemarkConflict:
+            self.write("UPDATE claims SET status='failed' WHERE id=?",(c["id"],))
+            if retries<9: return self.claim(uid,pid,retries+1)
+            with self.db: self.report("⚠️ ریمارک‌های تصادفی در پنل تکراری بودند؛ صدور تست انجام نشد.")
+            return self.send(uid,"صدور تست ممکن نشد؛ دوباره تلاش کنید.")
         except (Fault,Invalid) as e:
             # Definitive validation/auth failures do not consume quota; ambiguous requests retain the same remark.
             if isinstance(e,Fault) and e.status in (400,401,403,422):
                 self.write("UPDATE claims SET status='failed' WHERE id=?",(c["id"],))
-            self.queue(self.admin,"⚠️ خطای صدور تست\nآیدی: "+str(uid)+"\nریمارک: "+c["remark"]+"\nخطا: "+str(e))
+            with self.db: self.report("⚠️ خطای صدور تست\nآیدی: "+str(uid)+"\nریمارک: "+c["remark"]+"\nخطا: "+str(e))
             return self.send(uid,"صدور تست کامل نشد. لطفاً بعداً دوباره همین پلن را انتخاب کنید.")
         with self.db:
             self.db.execute("UPDATE claims SET status='done',link=? WHERE id=?",(link,c["id"]))
-            self.db.execute("INSERT INTO outbox(uid,body) VALUES(?,?)",(self.admin,"🎁 اشتراک تست صادر شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+(self.row("SELECT username FROM users WHERE id=?",(uid,))["username"] or "ندارد")+"\nریمارک: "+c["remark"]+"\nپلن: "+c["title"]+"\nحجم: "+size(p["data_limit"])))
+            self.report("🎁 اشتراک تست صادر شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+(self.row("SELECT username FROM users WHERE id=?",(uid,))["username"] or "ندارد")+"\nریمارک: "+c["remark"]+"\nپلن: "+c["title"]+"\nحجم: "+size(p["data_limit"]))
         self.send(uid,"✅ اشتراک تست شما آماده است\nنام: "+c["remark"]+"\nحجم: "+size(p["data_limit"])+"\nانقضا (UTC): "+datetime.fromtimestamp(p["expire"],timezone.utc).strftime("%Y-%m-%d %H:%M")+"\nلینک اشتراک:\n"+link)
     def callback(self,uid,data):
-        if data=="home": self.wizard=None if uid==self.admin else self.wizard; return self.home(uid)
+        self.actor=uid
+        if data=="home": self.wizard=None; return self.home(uid)
         if data.startswith("h:"): return self.home(uid,int(data.split(":")[1]))
         if data=="trial": return self.trial(uid)
         if data.startswith("claim:"): return self.claim(uid,int(data.split(":")[1]))
@@ -296,10 +431,32 @@ class Bot:
             b=self.row("SELECT * FROM buttons WHERE id=?",(int(data.split(":")[1]),))
             if b: return self.send(uid,b["body"])
             return self.home(uid)
-        if not data.startswith("a:") or uid!=self.admin: return
+        if not data.startswith("a:") or not self.is_admin(uid): return
         self.wizard=None
         a=data.split(":"); action=a[1]
         if action=="home": return self.admin_home()
+        if action=="backup": return self.backup_menu()
+        if action=="backupauto": return self.ask("backupauto","فاصله بکاپ خودکار به دقیقه؟ 120 یعنی هر دو ساعت؛ 0 برای غیرفعال کردن.")
+        if action=="backupnow":
+            self.send_document(uid,self.backup_bytes())
+            return self.backup_menu()
+        if action=="restore": return self.ask("restore","فایل بکاپ .raman را ارسال کنید. بازیابی بلافاصله انجام می‌شود و تنظیمات و کاربران محلی به زمان بکاپ بازمی‌گردند. اشتراک‌های روی پنل حذف یا بازگردانده نمی‌شوند.")
+        if action=="welcome": return self.ask("welcome","متن جدید استارت را ارسال کنید.")
+        if action=="admins": return self.admin_menu(max(0,int(a[2])) if len(a)>2 else 0)
+        if action=="addadmin": return self.ask("addadmin","آیدی عددی ادمین جدید را وارد کنید. تمام دسترسی‌ها از جمله دریافت بکاپ و افزودن ادمین به او داده می‌شود.")
+        if action=="deladmin":
+            target=int(a[2])
+            if target==self.owner: raise Invalid("مدیر اصلی قابل حذف نیست.")
+            return self.send(uid,"ادمین "+str(target)+" حذف شود؟",one([("✅ تأیید","a:confirmadmin:"+str(target)),("❌ لغو","a:admins")]))
+        if action=="confirmadmin":
+            target=int(a[2])
+            if target==self.owner: raise Invalid("مدیر اصلی قابل حذف نیست.")
+            with self.db:
+                self.db.execute("DELETE FROM admins WHERE id=?",(target,))
+                self.db.execute("DELETE FROM outbox WHERE uid=?",(target,))
+            self.wizards.pop(target,None)
+            if target==uid: return self.home(uid)
+            return self.admin_menu()
         if action=="servers": return self.servers()
         if action=="plans": return self.plans()
         if action=="buttons": return self.buttons(int(a[2]) if len(a)>2 else 0)
@@ -334,7 +491,7 @@ class Bot:
         if action=="search": return self.ask("search","آیدی عددی کاربر را وارد کنید.")
         if action=="block":
             target=int(a[2])
-            if target==self.admin: raise Invalid("مدیر قابل مسدودکردن نیست.")
+            if self.is_admin(target): raise Invalid("ادمین قابل مسدودکردن نیست.")
             self.write("UPDATE users SET blocked=1-blocked WHERE id=?",(target,)); return self.user(target)
         if action=="resetuser":
             self.write("UPDATE users SET epoch=epoch+1 WHERE id=?",(int(a[2]),)); return self.user(int(a[2]))
@@ -343,13 +500,38 @@ class Bot:
         if action=="broadcast": return self.ask("broadcast","متن پیام همگانی را وارد کنید.")
         if action=="confirmbroadcast": raise Invalid("برای تأیید، متن «ارسال» را در مرحله پیش‌نمایش بفرستید.")
     def message(self,uid,m):
+        self.actor=uid
         text=m.get("text","").strip()
         if text in ("/start","/cancel"):
-            if uid==self.admin: self.wizard=None
+            self.wizard=None
             return self.home(uid)
-        if uid!=self.admin or not self.wizard: return self.home(uid)
-        if not text: raise Invalid("لطفاً متن وارد کنید.")
+        if not self.is_admin(uid) or not self.wizard: return self.home(uid)
         w=self.wizard; step=w["step"]
+        if step=="restore":
+            if not m.get("document"): raise Invalid("فایل بکاپ را به صورت فایل ارسال کنید.")
+            self.restore_bytes(self.download_backup(m["document"]))
+            self.send(uid,"✅ بکاپ با موفقیت بازیابی شد.")
+            if self.is_admin(uid): return self.backup_menu()
+            return self.home(uid)
+        if not text: raise Invalid("لطفاً متن وارد کنید.")
+        if step=="backupauto":
+            n=number(text,0,525600)
+            with self.db:
+                self.db.executemany("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",[("backup_minutes",str(n)),("backup_last",str(int(time.time()))),("backup_retry","0")])
+            return self.backup_menu()
+        if step=="welcome":
+            if len(text)>4000: raise Invalid("متن حداکثر ۴۰۰۰ حرف باشد.")
+            self.put("welcome",text); self.wizard=None
+            self.send(uid,"✅ متن استارت ذخیره شد.")
+            return self.buttons()
+        if step=="addadmin":
+            target=number(text,1,2**63-1)
+            if target==self.owner: raise Invalid("این آیدی مدیر اصلی است.")
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO admins(id) VALUES(?)",(target,))
+                self.db.execute("UPDATE users SET blocked=0 WHERE id=?",(target,))
+            self.send(uid,"✅ ادمین اضافه شد. اگر هنوز ربات را استارت نکرده باید /start بزند.")
+            return self.admin_menu()
         if step=="ip": return self.ask("domain","دامنه لینک ساب را بدون پورت و بدون https:// وارد کنید.",base=ip_base(text))
         if step=="domain": return self.ask("login","نام کاربری پنل را وارد کنید.",base=w["base"],domain=domain(text))
         if step=="login": return self.ask("password","رمز عبور پنل را وارد کنید. تلاش می‌شود پیام رمز حذف شود.",base=w["base"],domain=w["domain"],login=text)
@@ -399,7 +581,7 @@ class Bot:
         if step=="broadcast_confirm":
             if text!="ارسال": raise Invalid("برای تأیید دقیقاً «ارسال» را وارد کنید.")
             with self.db:
-                cur=self.db.execute("INSERT INTO outbox(uid,body) SELECT id,? FROM users WHERE blocked=0 AND id<>?",(w["body"],self.admin))
+                cur=self.db.execute("INSERT INTO outbox(uid,body) SELECT id,? FROM users WHERE blocked=0 AND id<>? AND id NOT IN (SELECT id FROM admins)",(w["body"],self.owner))
             self.wizard=None; self.send(uid,"✅ "+str(cur.rowcount)+" پیام در صف ارسال قرار گرفت."); return self.admin_home()
     def handle(self,update):
         cb=update.get("callback_query"); m=(cb or {}).get("message") if cb else update.get("message")
@@ -410,7 +592,7 @@ class Bot:
             try: self.tg("answerCallbackQuery",callback_query_id=cb["id"])
             except Fault: pass
         self.register(u)
-        if self.row("SELECT blocked FROM users WHERE id=?",(uid,))["blocked"] and uid!=self.admin:
+        if self.row("SELECT blocked FROM users WHERE id=?",(uid,))["blocked"] and not self.is_admin(uid):
             return self.send(uid,"دسترسی شما مسدود شده است.")
         try:
             if cb: self.callback(uid,cb.get("data",""))
@@ -423,6 +605,7 @@ class Bot:
         r=self.row("SELECT v FROM kv WHERE k='offset'"); offset=int(r["v"]) if r else 0
         while True:
             try:
+                self.auto_backup()
                 self.drain()
                 queued=self.row("SELECT 1 FROM outbox WHERE next<=? LIMIT 1",(int(time.time()),))
                 updates=self.tg("getUpdates",offset=offset,timeout=1 if queued else 20,allowed_updates=["message","callback_query"])
