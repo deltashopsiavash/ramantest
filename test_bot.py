@@ -110,4 +110,27 @@ class TrialTests(unittest.TestCase):
             send.assert_called_once()
             self.assertEqual(b.get("backup_last"),"7300")
 
+    def test_panel_error_is_specific(self):
+        import requests
+        with patch.object(bot.requests.Session,"request",side_effect=requests.exceptions.ConnectTimeout()):
+            with self.assertRaises(bot.Fault) as ctx:
+                bot.http("http://10.0.0.1:8000/api/admin/token","POST",{"password":"secret"},True)
+            self.assertIn("10.0.0.1:8000",str(ctx.exception))
+            self.assertNotIn("secret",str(ctx.exception))
+    def test_async_panel_completion(self):
+        from concurrent.futures import Future
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        w={"step":"password"}
+        b.wizards[99]=w
+        f=Future()
+        s={"base":"http://10.0.0.2:8000","domain":"example.org","login":"admin","password":"secret"}
+        b.pending_logins[99]=(w,s,f)
+        with patch.object(b,"send"):
+            b.finish_logins()
+            self.assertIn(99,b.pending_logins)
+            f.set_result(s["base"])
+            b.finish_logins()
+            self.assertNotIn(99,b.pending_logins)
+            self.assertIsNotNone(b.row("SELECT * FROM servers WHERE base=?",(s["base"],)))
+
 if __name__=="__main__": unittest.main()
