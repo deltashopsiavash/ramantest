@@ -270,19 +270,20 @@ class TrialTests(unittest.TestCase):
             data=post.call_args.kwargs["data"]
             self.assertIn(bot.html.escape(link),data["caption"])
             self.assertEqual(json.loads(data["reply_markup"])["inline_keyboard"][0][0]["copy_text"]["text"],link)
-    def test_recover_legacy_link_without_consuming_quota(self):
+    def test_exhausted_quota_never_redelivers(self):
         b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
         c=bot.reserve(self.d,100,1)
-        p=json.loads(c["payload"])
-        link="https://sub.example.org:8000/sub/new.signed"
         with self.d: self.d.execute("UPDATE claims SET status='done',link='https://sub.example.org/sub/old' WHERE id=?",(c["id"],))
-        with patch.object(bot.Panel,"lookup",return_value={"username":p["username"],"note":p["note"],"subscription_url":link}) as lookup,patch.object(b,"send_trial") as send:
-            b.claim(100,1)
-            self.assertEqual(send.call_args.args[2],link)
-            b.claim(100,1)
-            lookup.assert_called_once()
+        with patch.object(bot.Panel,"lookup") as lookup,patch.object(bot.Panel,"provision") as provision,patch.object(b,"send_trial") as send,patch.object(b,"tg") as tg:
+            with b.menu_context(100,"callback123"):
+                b.claim(100,1)
+            tg.assert_called_once_with("answerCallbackQuery",callback_query_id="callback123",text=bot.DEFAULT_QUOTA_WARNING,show_alert=True,cache_time=0)
+            lookup.assert_not_called()
+            provision.assert_not_called()
+            send.assert_not_called()
             self.assertEqual(self.d.execute("SELECT count(*) FROM claims").fetchone()[0],1)
-            self.assertEqual(b.row("SELECT link_verified FROM claims WHERE id=?",(c["id"],))[0],1)
+            self.assertEqual(b.row("SELECT link_verified FROM claims WHERE id=?",(c["id"],))[0],0)
+
     def test_qr_failure_keeps_copyable_text(self):
         b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
         c=bot.reserve(self.d,100,1)
@@ -320,12 +321,65 @@ class TrialTests(unittest.TestCase):
         b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
         with self.d: self.d.execute("INSERT INTO admins VALUES(101)")
         link="https://sub.example.org:8000/sub/test"
-        with patch.object(bot.Panel,"provision",return_value=link),patch.object(b,"send_trial"),patch.object(b,"drain"):
+        with patch.object(bot.Panel,"provision",return_value=link),patch.object(b,"send_trial"),patch.object(b,"drain"),patch.object(b,"quota_warning"):
             b.claim(100,1)
             rows=self.d.execute("SELECT uid,kind,body FROM outbox ORDER BY uid").fetchall()
             self.assertEqual([r["uid"] for r in rows],[99,101])
             self.assertTrue(all(r["kind"]=="report" and "اشتراک تست جدید" in r["body"] for r in rows))
             b.claim(100,1)
             self.assertEqual(self.d.execute("SELECT count(*) FROM outbox").fetchone()[0],2)
+
+    def test_menu_edits_in_place_and_notifications_stay_separate(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        with patch.object(b,"tg",return_value={"message_id":50}) as tg:
+            with b.menu_context(99):
+                b.home(99)
+                b.admin_home()
+                b.servers()
+                b.notify(99,"report")
+            self.assertEqual([x.args[0] for x in tg.call_args_list],["sendMessage","editMessageText","editMessageText","sendMessage"])
+            self.assertEqual(tg.call_args_list[1].kwargs["message_id"],50)
+            self.assertEqual(tg.call_args_list[2].kwargs["message_id"],50)
+            with b.menu_context(99):
+                tg.side_effect=bot.Fault(400,not_modified=True)
+                b.home(99)
+                self.assertEqual(tg.call_args.args[0],"editMessageText")
+    def test_expired_menu_fallback_and_callback_uses_clicked_message(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        b.menu_messages[99]=40
+        with patch.object(b,"tg",side_effect=[bot.Fault(400),{"message_id":51}]) as tg:
+            with b.menu_context(99):
+                b.home(99)
+            self.assertEqual(b.menu_messages[99],51)
+            self.assertEqual([x.args[0] for x in tg.call_args_list],["editMessageText","sendMessage"])
+        with patch.object(b,"tg",return_value={"message_id":55}) as tg,patch.object(b,"drain"),patch.object(b.ack,"submit"):
+            b.handle({"callback_query":{"id":"cb","from":{"id":99},"data":"a:home","message":{"message_id":55,"text":"old menu","chat":{"id":99,"type":"private"}}}})
+            self.assertEqual(tg.call_args.args[0],"editMessageText")
+            self.assertEqual(tg.call_args.kwargs["message_id"],55)
+    def test_explicit_block_unblock_and_emoji(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        with patch.object(b,"send") as send:
+            b.callback(99,"a:block:100")
+            b.callback(99,"a:block:100")
+            self.assertEqual(b.row("SELECT blocked FROM users WHERE id=100")[0],1)
+            self.assertIn("آنبلاک",send.call_args.args[2][0][0][0])
+            b.callback(99,"a:unblock:100")
+            b.callback(99,"a:unblock:100")
+            self.assertEqual(b.row("SELECT blocked FROM users WHERE id=100")[0],0)
+            self.assertIn("بلاک کاربر",send.call_args.args[2][0][0][0])
+        self.assertEqual(bot.button_label("پلن تست","claim:1"),"📦 پلن تست")
+        self.assertEqual(bot.button_label("🎁 تست","trial"),"🎁 تست")
+    def test_custom_quota_text(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        with patch.object(b,"send"),patch.object(b,"tg") as tg:
+            b.callback(99,"a:quota_text")
+            b.message(99,{"text":"⚠️ سهمیه تست تمام شد."})
+            self.assertEqual(b.get("quota_warning"),"⚠️ سهمیه تست تمام شد.")
+            with b.menu_context(100,"cb"):
+                b.quota_warning(100)
+            tg.assert_called_once_with("answerCallbackQuery",callback_query_id="cb",text="⚠️ سهمیه تست تمام شد.",show_alert=True,cache_time=0)
+            b.callback(99,"a:quota_text")
+            with self.assertRaises(bot.Invalid): b.message(99,{"text":"x"*201})
+            self.assertEqual(b.get("quota_warning"),"⚠️ سهمیه تست تمام شد.")
 
 if __name__=="__main__": unittest.main()
