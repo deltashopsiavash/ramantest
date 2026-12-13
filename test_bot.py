@@ -214,4 +214,39 @@ class TrialTests(unittest.TestCase):
             self.assertEqual(b.server_row(1)["password"],"newpassword")
             self.assertEqual(b.row("SELECT server FROM plans WHERE id=1")[0],1)
 
+    def test_group_picker_multiselect_and_page(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        groups=[{"id":i,"name":"Group "+str(i)} for i in range(1,13)]
+        with patch.object(bot.Panel,"groups",return_value=groups),patch.object(b,"send",return_value={"message_id":50}) as send,patch.object(b,"tg") as tg:
+            b.callback(99,"a:choose:1")
+            w=b.wizards[99]; prefix="a:g:"+w["nonce"]+":"
+            self.assertEqual(w["selected"],set())
+            self.assertIn("Group 1",send.call_args.args[2][0][0][0])
+            b.callback(99,prefix+"t:2")
+            b.callback(99,prefix+"p:1")
+            b.callback(99,prefix+"t:12")
+            self.assertEqual(w["selected"],{2,12})
+            self.assertEqual(w["page"],1)
+            b.callback(99,prefix+"t:12")
+            self.assertEqual(w["selected"],{2})
+            b.callback(99,prefix+"all")
+            self.assertEqual(len(w["selected"]),12)
+            b.callback(99,prefix+"none")
+            with self.assertRaises(bot.Invalid): b.callback(99,prefix+"ok")
+            b.callback(99,prefix+"t:12")
+            b.callback(99,prefix+"ok")
+            self.assertEqual(b.wizards[99]["step"],"title")
+            self.assertEqual(b.wizards[99]["groups"],[12])
+            with self.assertRaises(bot.Invalid): b.callback(99,prefix+"t:2")
+    def test_group_picker_permission_and_stale_server(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        with patch.object(bot.Panel,"groups",return_value=[{"id":2,"name":"Allowed"}]),patch.object(b,"send",return_value={"message_id":50}):
+            b.callback(99,"a:choose:1")
+            w=b.wizards[99]; prefix="a:g:"+w["nonce"]+":"
+            b.callback(100,prefix+"t:2")
+            self.assertEqual(w["selected"],set())
+            with self.assertRaises(bot.Invalid): b.callback(99,prefix+"t:3")
+            with self.d: self.d.execute("UPDATE servers SET revision=revision+1 WHERE id=1")
+            with self.assertRaises(bot.Invalid): b.callback(99,prefix+"t:2")
+
 if __name__=="__main__": unittest.main()
