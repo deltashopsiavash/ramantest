@@ -6,13 +6,16 @@ import requests, threading, ssl, socket, io, html
 import qrcode
 from http import client as http_client
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, timedelta
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.7"
+VERSION = "1.1.8"
+DEFAULT_QUOTA_WARNING = "سهمیه شما به اتمام رسیده و شما قادر به دریافت تست نمیباشید"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
@@ -20,8 +23,9 @@ CONFIG = os.environ.get("RAMAN_CONFIG", "/etc/ramantest/config.json")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("ramantest")
 class Fault(Exception):
-    def __init__(self, status=0, detail=""):
+    def __init__(self, status=0, detail="",not_modified=False):
         self.status = status
+        self.not_modified=not_modified
         super().__init__(detail or ("HTTP " + str(status) if status else "connection failure"))
 class Invalid(Exception): pass
 class RemarkConflict(Exception): pass
@@ -109,7 +113,11 @@ def http(url, method="GET", data=None, form=False, headers=None, timeout=15,pin=
             if 300<=response.status_code<400:
                 raise Fault(response.status_code,label+" مسیر HTTP را تغییر می‌دهد؛ آدرس یا تنظیمات SSL پنل را بررسی کنید.")
             if response.status_code>=400:
-                raise Fault(response.status_code,label+" HTTP "+str(response.status_code))
+                unchanged=False
+                if telegram and response.status_code==400:
+                    try: unchanged="message is not modified" in str(response.json().get("description","")).lower()
+                    except ValueError: pass
+                raise Fault(response.status_code,label+" HTTP "+str(response.status_code),not_modified=unchanged)
             try: return response.json() if response.content else {}
             except ValueError: raise Fault(502,label+" پاسخ JSON معتبر نداد.") from None
     except requests.exceptions.SSLError: raise Fault(0,label+" خطای TLS/SSL") from None
@@ -338,8 +346,18 @@ def reserve(d, uid, pid):
         cur=d.execute("INSERT INTO claims(uid,plan,epoch,remark,payload,server,title,status,created) VALUES(?,?,?,?,?,?,?,'pending',?)",(uid,pid,user["epoch"],name,json.dumps(payload),p["server"],p["title"],int(time.time())))
         return d.execute("SELECT * FROM claims WHERE id=?",(cur.lastrowid,)).fetchone()
 
+def button_label(t,v):
+    # Keep user-supplied emoji; supply a useful icon on plain dynamic labels.
+    if any(unicodedata.category(x)=="So" or 0x1F1E6<=ord(x)<=0x1F1FF for x in t): return t
+    if t=="قبلی": return "◀️ "+t
+    if t=="بعدی": return "▶️ "+t
+    icon="🔘"
+    if v.startswith(("a:plan:","claim:")): icon="📦"
+    elif v.startswith(("a:choose:","a:server:")): icon="🖥"
+    elif v.startswith("a:user:"): icon="👤"
+    return icon+" "+t
 def kb(rows):
-    return {"inline_keyboard":[[{"text":t,"callback_data":v} for t,v in row] for row in rows]}
+    return {"inline_keyboard":[[{"text":button_label(t,v),"callback_data":v} for t,v in row] for row in rows]}
 def one(items): return [[x] for x in items]
 BACK=[("🔙 بازگشت","a:home")]
 class Bot:
@@ -351,6 +369,8 @@ class Bot:
         self.inflight={}
         self.panel_workers=ThreadPoolExecutor(max_workers=4,thread_name_prefix="panel")
         self.pending_logins={}
+        self.menu_messages={}
+        self.ui=threading.local()
         self.url="https://api.telegram.org/bot"+cfg["token"]+"/"
     @property
     def admin(self): return self.actor
@@ -478,10 +498,49 @@ class Bot:
         r=http(self.url+method,"POST",kw,timeout=35 if method=="getUpdates" else 8)
         if not isinstance(r,dict) or not r.get("ok"): raise Fault(502)
         return r["result"]
-    def send(self,uid,body,rows=None):
+    @contextmanager
+    def menu_context(self,uid,callback_id=None):
+        old=(getattr(self.ui,"uid",None),getattr(self.ui,"callback_id",None),getattr(self.ui,"answered",False))
+        self.ui.uid=uid; self.ui.callback_id=callback_id; self.ui.answered=False
+        try: yield
+        finally: self.ui.uid,self.ui.callback_id,self.ui.answered=old
+    def notify(self,uid,body,rows=None):
+        # Reports, private messages and broadcasts must always be independent.
         kw={"chat_id":uid,"text":str(body)[:4096],"link_preview_options":{"is_disabled":True}}
         if rows is not None: kw["reply_markup"]=kb(rows)
         return self.tg("sendMessage",**kw)
+    def send(self,uid,body,rows=None):
+        if getattr(self.ui,"uid",None)!=uid: return self.notify(uid,body,rows)
+        if rows is None:
+            rows=one([("❌ لغو","a:home")]) if self.wizards.get(uid) else one([("🔙 بازگشت","home")])
+        kw={"chat_id":uid,"text":str(body)[:4096],"link_preview_options":{"is_disabled":True},"reply_markup":kb(rows)}
+        mid=self.menu_messages.get(uid)
+        if mid:
+            try: return self.tg("editMessageText",message_id=mid,**kw)
+            except Fault as e:
+                if e.not_modified: return {"message_id":mid}
+                if e.status!=400: raise
+                # A deleted/expired/non-text menu cannot be edited.
+                log.info("Menu edit unavailable uid=%s; creating replacement",uid)
+        result=self.tg("sendMessage",**kw)
+        if isinstance(result,dict) and result.get("message_id"): self.menu_messages[uid]=result["message_id"]
+        return result
+    def answer_ui(self,text=None,alert=False):
+        cb=getattr(self.ui,"callback_id",None)
+        if not cb or getattr(self.ui,"answered",False): return False
+        self.ui.answered=True
+        if text is None:
+            self.ack.submit(self.acknowledge,cb)
+            return True
+        try:
+            self.tg("answerCallbackQuery",callback_query_id=cb,text=text,show_alert=alert,cache_time=0)
+            return True
+        except Fault: return False
+    def quota_warning(self,uid):
+        text=self.get("quota_warning",DEFAULT_QUOTA_WARNING)
+        if len(text.encode("utf-16-le"))//2<=200 and self.answer_ui(text,True): return
+        self.answer_ui()
+        return self.send(uid,text,one([("🔙 بازگشت","home")]))
     def send_trial(self,uid,c,link,repeat=False):
         p=json.loads(c["payload"])
         title="✅ اشتراک تست شما آماده است" if not repeat else "🎁 اشتراک تست قبلی شما (سهمیه این پلن تمام شده است)"
@@ -600,31 +659,32 @@ class Bot:
             self.pending_logins.pop(uid,None)
             if not self.is_admin(uid) or self.wizards.get(uid) is not wizard: continue
             self.actor=uid
-            try:
-                base,api,pin=future.result()
-            except PinRequired as e:
-                self.ask("tls_confirm","پنل روی HTTPS است اما گواهی برای IP معتبر نیست.\nSHA-256:\n"+e.pin+"\nاثر انگشت را مستقیماً روی سرور پنل بررسی کنید. اگر یکسان است، همان اثر انگشت را اینجا ارسال کنید. رمز قبل از این تأیید به پنل ارسال نشده است.",server=s,pin=e.pin)
-            except Fault as e:
-                if e.status in (401,403):
-                    self.send(uid,"ورود پنل رد شد؛ نام کاربری یا رمز عبور را بررسی کنید. رمز را دوباره بفرستید یا لغو کنید.")
+            with self.menu_context(uid):
+                try:
+                    base,api,pin=future.result()
+                except PinRequired as e:
+                    self.ask("tls_confirm","پنل روی HTTPS است اما گواهی برای IP معتبر نیست.\nSHA-256:\n"+e.pin+"\nاثر انگشت را مستقیماً روی سرور پنل بررسی کنید. اگر یکسان است، همان اثر انگشت را اینجا ارسال کنید. رمز قبل از این تأیید به پنل ارسال نشده است.",server=s,pin=e.pin)
+                except Fault as e:
+                    if e.status in (401,403):
+                        self.send(uid,"ورود پنل رد شد؛ نام کاربری یا رمز عبور را بررسی کنید. رمز را دوباره بفرستید یا لغو کنید.")
+                    else:
+                        self.send(uid,"خطای ارتباط: "+str(e)+"\nرمز را دوباره بفرستید یا برای تغییر آدرس، لغو کنید.")
+                except Exception:
+                    self.send(uid,"خطای بررسی پنل؛ دوباره تلاش کنید.")
                 else:
-                    self.send(uid,"خطای ارتباط: "+str(e)+"\nرمز را دوباره بفرستید یا برای تغییر آدرس، لغو کنید.")
-            except Exception:
-                self.send(uid,"خطای بررسی پنل؛ دوباره تلاش کنید.")
-            else:
-                if s.get("edit_id"):
-                    r=self.row("SELECT * FROM servers WHERE id=? AND deleted=0 AND revision=?",(s["edit_id"],s["revision"]))
-                    if not r:
-                        self.wizard=None; self.send(uid,"تنظیمات سرور تغییر کرده؛ تغییر جدید ذخیره نشد."); continue
-                    if urlsplit(r["base"]).netloc!=urlsplit(base).netloc and self.row("SELECT 1 FROM claims WHERE server=? AND status='pending' LIMIT 1",(r["id"],)):
-                        self.wizard=None; self.send(uid,"درخواست صدور نیمه‌تمام ایجاد شده؛ تغییر IP ذخیره نشد."); continue
-                    self.write("UPDATE servers SET base=?,api=?,domain=?,login=?,password=?,tls_pin=?,revision=revision+1 WHERE id=?",(base,api,s["domain"],s["login"],s["password"],pin,r["id"]))
-                    self.send(uid,"✅ تنظیمات سرور تغییر کرد و ورود API تأیید شد.")
-                    self.server_menu(r["id"]); continue
-                self.write("INSERT INTO servers(base,api,domain,login,password,tls_pin) VALUES(?,?,?,?,?,?)",(base,api,s["domain"],s["login"],s["password"],pin))
-                self.wizard=None
-                self.send(uid,"✅ سرور ثبت شد و ورود API تأیید شد.")
-                self.servers()
+                    if s.get("edit_id"):
+                        r=self.row("SELECT * FROM servers WHERE id=? AND deleted=0 AND revision=?",(s["edit_id"],s["revision"]))
+                        if not r:
+                            self.wizard=None; self.send(uid,"تنظیمات سرور تغییر کرده؛ تغییر جدید ذخیره نشد."); continue
+                        if urlsplit(r["base"]).netloc!=urlsplit(base).netloc and self.row("SELECT 1 FROM claims WHERE server=? AND status='pending' LIMIT 1",(r["id"],)):
+                            self.wizard=None; self.send(uid,"درخواست صدور نیمه‌تمام ایجاد شده؛ تغییر IP ذخیره نشد."); continue
+                        self.write("UPDATE servers SET base=?,api=?,domain=?,login=?,password=?,tls_pin=?,revision=revision+1 WHERE id=?",(base,api,s["domain"],s["login"],s["password"],pin,r["id"]))
+                        self.send(uid,"✅ تنظیمات سرور تغییر کرد و ورود API تأیید شد.")
+                        self.server_menu(r["id"]); continue
+                    self.write("INSERT INTO servers(base,api,domain,login,password,tls_pin) VALUES(?,?,?,?,?,?)",(base,api,s["domain"],s["login"],s["password"],pin))
+                    self.wizard=None
+                    self.send(uid,"✅ سرور ثبت شد و ورود API تأیید شد.")
+                    self.servers()
     def delete_password_message(self,uid,message_id):
         try: self.tg("deleteMessage",chat_id=uid,message_id=message_id)
         except Fault: pass
@@ -687,7 +747,7 @@ class Bot:
         page=max(0,page)
         custom=self.q("SELECT * FROM buttons ORDER BY id LIMIT 20 OFFSET ?",(page*20,))
         total=self.row("SELECT count(*) n FROM buttons")["n"]
-        rows=one([("✏️ تغییر متن استارت","a:welcome"),("➕ افزودن دکمه","a:addbutton")]+[("🗑 "+r["title"],"a:delbutton:"+str(r["id"])) for r in custom])
+        rows=one([("✏️ تغییر متن استارت","a:welcome"),("⚠️ تغییر متن اتمام سهمیه","a:quota_text"),("➕ افزودن دکمه","a:addbutton")]+[("🗑 "+r["title"],"a:delbutton:"+str(r["id"])) for r in custom])
         nav=[]
         if page: nav.append(("قبلی","a:buttons:"+str(page-1)))
         if (page+1)*20<total: nav.append(("بعدی","a:buttons:"+str(page+1)))
@@ -710,21 +770,18 @@ class Bot:
         cap=r["allowance"]; cap="طبق پلن" if cap is None else ("نامحدود" if cap==-1 else str(cap))
         text="آیدی: "+str(uid)+"\nنام: "+r["name"]+"\nنام کاربری: "+(r["username"] or "ندارد")+"\nوضعیت: "+("مسدود" if r["blocked"] else "فعال")+"\nتست‌های دوره فعلی: "+str(used)+"\nسقف اختصاصی هر پلن: "+cap
         s=str(uid)
-        self.send(self.admin,text,one([("رفع بلاک" if r["blocked"] else "بلاک","a:block:"+s),("💬 پیام خصوصی","a:pm:"+s),("🔄 ریست تست","a:resetuser:"+s),("➕ محدودیت اختصاصی","a:allow:"+s),("🔙 کاربران","a:users:0")]))
+        self.send(self.admin,text,one([("🔓 آنبلاک (رفع مسدودی)","a:unblock:"+s) if r["blocked"] else ("🚫 بلاک کاربر","a:block:"+s),("💬 پیام خصوصی","a:pm:"+s),("🔄 ریست تست","a:resetuser:"+s),("➕ محدودیت اختصاصی","a:allow:"+s),("🔙 کاربران","a:users:0")]))
     def ask(self,step,prompt,**data):
         self.wizard={"step":step,**data}
         self.send(self.admin,prompt,one([("❌ لغو","a:home")]))
     def trial(self,uid):
         rows=self.q("SELECT p.* FROM plans p JOIN servers s ON s.id=p.server WHERE p.active=1 AND s.enabled=1 AND s.deleted=0 ORDER BY p.id")
-        if not rows: return self.send(uid,"در حال حاضر اشتراک تست فعال نیست.")
+        if not rows: return self.send(uid,"در حال حاضر اشتراک تست فعال نیست.",one([("🔙 بازگشت","home")]))
         self.send(uid,"پلن تست رایگان را انتخاب کنید.",one([(r["title"]+" | "+size(r["bytes"])+" | "+str(r["days"])+" روز","claim:"+str(r["id"])) for r in rows]+[("🔙 بازگشت","home")]))
     def claim(self,uid,pid,retries=0):
         c=reserve(self.db,uid,pid)
-        if c is None: return self.send(uid,"سهمیه شما تمام شده است.")
-        if c["status"]=="done":
-            try: link=self.recover_trial_link(c)
-            except (Fault,Invalid): return self.send(uid,"سهمیه این پلن تمام شده است، اما لینک قبلی از پنل تأیید نشد؛ دوباره تلاش کنید یا به مدیر اطلاع دهید.")
-            return self.send_trial(uid,c,link,repeat=True)
+        if c is None or c["status"]=="done": return self.quota_warning(uid)
+        self.answer_ui()
         p=json.loads(c["payload"]); s=self.row("SELECT * FROM servers WHERE id=?",(c["server"],))
         try: link=Panel(s).provision(p)
         except RemarkConflict:
@@ -762,8 +819,9 @@ class Bot:
             try:
                 return self.tg("editMessageText",chat_id=uid,message_id=w["message_id"],text=body,reply_markup=kb(rows))
             except Fault as e:
-                if e.status==400: return
-                raise
+                if e.not_modified: return {"message_id":w["message_id"]}
+                if e.status!=400: raise
+                self.menu_messages.pop(uid,None)
         msg=self.send(uid,body,rows)
         if isinstance(msg,dict): w["message_id"]=msg.get("message_id")
         return msg
@@ -791,9 +849,6 @@ class Bot:
         elif action=="ok":
             if not w["selected"]: raise Invalid("حداقل یک گروه را انتخاب کنید.")
             ids=[g["id"] for g in w["options"] if g["id"] in w["selected"]]
-            if w.get("message_id"):
-                try: self.tg("editMessageReplyMarkup",chat_id=uid,message_id=w["message_id"],reply_markup=kb([]))
-                except Fault: pass
             return self.ask("title","نام پلن تست را وارد کنید.",sid=w["sid"],groups=ids,revision=w["revision"])
         else: raise Invalid("گزینه معتبر نیست.")
         return self.group_picker(uid,w,refresh=True)
@@ -805,7 +860,7 @@ class Bot:
         if data.startswith("claim:"): return self.claim(uid,int(data.split(":")[1]))
         if data.startswith("b:"):
             b=self.row("SELECT * FROM buttons WHERE id=?",(int(data.split(":")[1]),))
-            if b: return self.send(uid,b["body"])
+            if b: return self.send(uid,b["body"],one([("🔙 بازگشت","home")]))
             return self.home(uid)
         if not data.startswith("a:") or not self.is_admin(uid): return
         a=data.split(":"); action=a[1]
@@ -828,6 +883,7 @@ class Bot:
             return self.backup_menu()
         if action=="restore": return self.ask("restore","فایل بکاپ .raman را ارسال کنید. بازیابی بلافاصله انجام می‌شود و تنظیمات و کاربران محلی به زمان بکاپ بازمی‌گردند. اشتراک‌های روی پنل حذف یا بازگردانده نمی‌شوند.")
         if action=="welcome": return self.ask("welcome","متن جدید استارت را ارسال کنید.")
+        if action=="quota_text": return self.ask("quota_text","متن فعلی اخطار اتمام سهمیه:\n"+self.get("quota_warning",DEFAULT_QUOTA_WARNING)+"\n\nمتن جدید را ارسال کنید (حداکثر ۲۰۰ واحد متنی تلگرام).")
         if action=="admins": return self.admin_menu(max(0,int(a[2])) if len(a)>2 else 0)
         if action=="addadmin": return self.ask("addadmin","آیدی عددی ادمین جدید را وارد کنید. تمام دسترسی‌ها از جمله دریافت بکاپ و افزودن ادمین به او داده می‌شود.")
         if action=="deladmin":
@@ -899,10 +955,12 @@ class Bot:
         if action=="delbutton":
             self.write("DELETE FROM buttons WHERE id=?",(int(a[2]),)); return self.buttons()
         if action=="search": return self.ask("search","آیدی عددی کاربر را وارد کنید.")
-        if action=="block":
+        if action in ("block","unblock"):
             target=int(a[2])
-            if self.is_admin(target): raise Invalid("ادمین قابل مسدودکردن نیست.")
-            self.write("UPDATE users SET blocked=1-blocked WHERE id=?",(target,)); return self.user(target)
+            if action=="block" and self.is_admin(target): raise Invalid("ادمین قابل مسدودکردن نیست.")
+            if not self.row("SELECT 1 FROM users WHERE id=?",(target,)): raise Invalid("کاربر پیدا نشد.")
+            self.write("UPDATE users SET blocked=? WHERE id=?",(1 if action=="block" else 0,target))
+            return self.user(target)
         if action=="resetuser":
             self.write("UPDATE users SET epoch=epoch+1 WHERE id=?",(int(a[2]),)); return self.user(int(a[2]))
         if action=="pm": return self.ask("pm","متن پیام خصوصی را وارد کنید.",target=int(a[2]))
@@ -932,6 +990,10 @@ class Bot:
             with self.db:
                 self.db.executemany("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",[("backup_minutes",str(n)),("backup_last",str(int(time.time()))),("backup_retry","0")])
             return self.backup_menu()
+        if step=="quota_text":
+            if len(text.encode("utf-16-le"))//2>200: raise Invalid("متن اخطار برای پنجره تلگرام باید حداکثر ۲۰۰ واحد متنی باشد؛ متن کوتاه‌تری بفرستید.")
+            self.put("quota_warning",text); self.wizard=None
+            return self.buttons()
         if step=="welcome":
             if len(text)>4000: raise Invalid("متن حداکثر ۴۰۰۰ حرف باشد.")
             self.put("welcome",text); self.wizard=None
@@ -1023,7 +1085,7 @@ class Bot:
             value=number(text,-1,1000000)
             self.write("UPDATE users SET allowance=? WHERE id=?",(value or None,w["target"])); self.wizard=None; return self.user(w["target"])
         if step=="pm":
-            self.send(w["target"],text); self.wizard=None; self.send(uid,"✅ پیام ارسال شد."); return self.user(w["target"])
+            self.notify(w["target"],text); self.wizard=None; self.send(uid,"✅ پیام ارسال شد."); return self.user(w["target"])
         if step=="broadcast": return self.ask("broadcast_confirm","پیش‌نمایش:\n"+text+"\n\nبرای تأیید کلمه ارسال را بفرستید یا لغو کنید.",body=text)
         if step=="broadcast_confirm":
             if text!="ارسال": raise Invalid("برای تأیید دقیقاً «ارسال» را وارد کنید.")
@@ -1035,17 +1097,26 @@ class Bot:
         if not m or m.get("chat",{}).get("type")!="private": return
         u=cb["from"] if cb else m["from"]; uid=u["id"]
         if uid!=m["chat"]["id"]: return
-        if cb:
-            self.ack.submit(self.acknowledge,cb["id"])
-        self.register(u)
-        self.drain()
-        if self.row("SELECT blocked FROM users WHERE id=?",(uid,))["blocked"] and not self.is_admin(uid):
-            return self.send(uid,"دسترسی شما مسدود شده است.")
-        try:
-            if cb: self.callback(uid,cb.get("data",""))
-            else: self.message(uid,m)
-        except Invalid as e: self.send(uid,str(e))
-        except Fault as e: self.send(uid,"خطای ارتباط: "+str(e)+"؛ دوباره تلاش کنید.")
+        if cb and m.get("text") is not None and m.get("message_id"):
+            self.menu_messages[uid]=m["message_id"]
+        with self.menu_context(uid,cb["id"] if cb else None):
+            try:
+                self.register(u)
+                self.drain()
+                if self.row("SELECT blocked FROM users WHERE id=?",(uid,))["blocked"] and not self.is_admin(uid):
+                    if not self.answer_ui("دسترسی شما مسدود شده است.",True):
+                        self.send(uid,"دسترسی شما مسدود شده است.")
+                    return
+                if cb:
+                    if not cb.get("data","").startswith("claim:"): self.answer_ui()
+                    self.callback(uid,cb.get("data",""))
+                else: self.message(uid,m)
+            except Invalid as e:
+                if not self.answer_ui(str(e)[:200],True): self.send(uid,str(e))
+            except Fault as e:
+                self.answer_ui()
+                self.send(uid,"خطای ارتباط: "+str(e)+"؛ دوباره تلاش کنید.")
+            finally: self.answer_ui()
     def run(self):
         self.tg("deleteWebhook",drop_pending_updates=False)
         log.info("Bot started version %s (PID %s)",VERSION,os.getpid())
