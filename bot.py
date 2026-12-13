@@ -2,7 +2,8 @@
 """Independent Persian trial subscription bot for PasarGuard."""
 import os, sys, json, sqlite3, time, re, secrets, ipaddress, logging, tempfile, hashlib, base64
 from cryptography.fernet import Fernet, InvalidToken
-import requests, threading, ssl, socket, http.client
+import requests, threading, ssl, socket
+from http import client as http_client
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, timedelta
@@ -65,7 +66,7 @@ def pinned_http(url,method,data,form,headers,pin):
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname=False
     ctx.verify_mode=ssl.CERT_NONE
-    conn=http.client.HTTPSConnection(u.hostname,u.port or 443,timeout=4,context=ctx)
+    conn=http_client.HTTPSConnection(u.hostname,u.port or 443,timeout=4,context=ctx)
     try:
         conn.connect()
         actual=hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
@@ -83,7 +84,7 @@ def pinned_http(url,method,data,form,headers,pin):
         raw=response.read(8*1024*1024)
         try: return json.loads(raw) if raw else {}
         except ValueError: raise Fault(502,"پاسخ JSON پنل معتبر نیست.") from None
-    except (OSError,http.client.HTTPException):
+    except (OSError,http_client.HTTPException):
         raise Fault(0,"ارتباط HTTPS با پنل "+u.netloc+" برقرار نشد.") from None
     finally: conn.close()
 
