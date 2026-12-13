@@ -13,9 +13,9 @@ SERVICE=ramantest.service
 if [[ "$MODE" == update && ! -s "$CONF/config.json" ]]; then
   echo "Bot is not installed."; exit 1
 fi
-if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! /usr/bin/python3 -c "import cryptography.fernet" >/dev/null 2>&1; then
+if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! /usr/bin/python3 -c "import cryptography.fernet, requests" >/dev/null 2>&1; then
   apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y python3 curl ca-certificates python3-cryptography
+  DEBIAN_FRONTEND=noninteractive apt-get install -y python3 curl ca-certificates python3-cryptography python3-requests
 fi
 command -v systemctl >/dev/null || { echo "systemd is required."; exit 1; }
 command -v flock >/dev/null || { echo "flock is required."; exit 1; }
@@ -29,7 +29,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$BASE/bot.py" -o "$TMP/bot.py"
 /usr/bin/python3 -m py_compile "$TMP/bot.py"
-/usr/bin/python3 -c "import cryptography.fernet"
+/usr/bin/python3 -c "import cryptography.fernet, requests"
 if [[ ! -s "$CONF/config.json" ]]; then
   python3 - "$TMP/config.json" <<'PY'
 import getpass,json,re,sys,urllib.request
