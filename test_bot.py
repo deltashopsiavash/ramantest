@@ -1,5 +1,6 @@
 import json
 import tempfile
+import os
 import unittest
 from unittest.mock import patch
 from datetime import datetime, timezone
@@ -43,7 +44,7 @@ class TrialTests(unittest.TestCase):
         p=bot.Panel(self.d.execute("SELECT * FROM servers").fetchone())
         c=bot.reserve(self.d,100,1)
         body=json.loads(c["payload"])
-        r={"username":body["username"],"data_limit":body["data_limit"],"expire":datetime.fromtimestamp(body["expire"],timezone.utc).isoformat(),"subscription_url":"/sub/test"}
+        r={"username":body["username"],"data_limit":body["data_limit"],"expire":datetime.fromtimestamp(body["expire"],timezone.utc).isoformat(),"subscription_url":"/sub/test","note":body["note"]}
         with patch.object(p,"lookup",return_value=None),patch.object(p,"call",return_value=r) as call:
             self.assertEqual(p.provision(body),"https://sub.example.org/sub/test")
             call.assert_called_once_with("/api/user","POST",body)
@@ -56,5 +57,57 @@ class TrialTests(unittest.TestCase):
             b.callback(100,"a:confirmreset")
             send.assert_not_called()
         self.assertEqual(self.d.execute("SELECT epoch FROM users WHERE id=100").fetchone()[0],0)
+
+    def test_numeric_remark_and_collision(self):
+        c=bot.reserve(self.d,100,1)
+        self.assertRegex(c["remark"],r"^[1-9][0-9]{4}$")
+        payload=json.loads(c["payload"])
+        p=bot.Panel(self.d.execute("SELECT * FROM servers").fetchone())
+        with patch.object(p,"lookup",return_value={"username":c["remark"],"note":"another user's account"}):
+            with self.assertRaises(bot.RemarkConflict): p.provision(payload)
+    def test_admin_wizards_and_reports(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        with self.d: self.d.execute("INSERT INTO admins VALUES(101)")
+        with patch.object(b,"send"):
+            b.callback(99,"a:welcome")
+            b.callback(101,"a:addadmin")
+            b.message(99,{"text":"سلام جدید"})
+            self.assertEqual(b.get("welcome"),"سلام جدید")
+            b.message(101,{"text":"102"})
+            self.assertTrue(b.is_admin(102))
+            b.register({"id":103,"username":"example"})
+            self.assertEqual({r[0] for r in self.d.execute("SELECT uid FROM outbox")},{99,101,102})
+            b.callback(101,"a:confirmadmin:102")
+            self.assertFalse(b.is_admin(102))
+            with self.assertRaises(bot.Invalid): b.callback(101,"a:confirmadmin:99")
+    def test_encrypted_restore(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        b.put("welcome","old")
+        b.put("offset","1")
+        with self.d: self.d.execute("INSERT INTO admins VALUES(101)")
+        backup=b.backup_bytes()
+        self.assertNotIn(b"secret",backup)
+        b.put("welcome","new")
+        b.put("offset","5")
+        with self.d: self.d.execute("DELETE FROM admins")
+        with patch.dict(os.environ,{"RAMAN_DATA":self.tmp.name}):
+            b.restore_bytes(backup)
+        self.assertEqual(b.get("welcome"),"old")
+        self.assertEqual(b.get("offset"),"5")
+        self.assertTrue(b.is_admin(101))
+        wrong=bot.Bot({"admin_id":99,"token":"123:other"},self.d)
+        with self.assertRaises(bot.Invalid): wrong.restore_bytes(backup)
+        with self.assertRaises(bot.Invalid): b.restore_bytes(backup[:-2]+b"xx")
+    def test_auto_backup_schedule(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        b.put("backup_minutes","120")
+        b.put("backup_last","100")
+        with patch("bot.time.time",return_value=7299),patch.object(b,"send_document") as send:
+            b.auto_backup()
+            send.assert_not_called()
+        with patch("bot.time.time",return_value=7300),patch.object(b,"send_document") as send:
+            b.auto_backup()
+            send.assert_called_once()
+            self.assertEqual(b.get("backup_last"),"7300")
 
 if __name__=="__main__": unittest.main()
