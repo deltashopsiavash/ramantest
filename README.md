@@ -37,3 +37,7 @@ Live verification requires a valid Telegram token, reachable PasarGuard panel an
 - Management → Admin: add/remove by numeric Telegram user ID; every added admin has full management rights and receives reports. The installation owner cannot be removed, to prevent lockout. Only appoint trusted admins. Each admin has a separate input session.
 - New remarks are random five-digit numbers from 10000 through 99999, with collision checks against existing local and remote accounts. Existing accounts keep their names. There are only 90,000 possible globally reserved local numeric remarks.
 - Update installs the cryptography dependency automatically. Existing data are migrated by creating the new admins table without deleting old data.
+
+## v1.1.2 — panel transport
+
+Enter IPv4:port as before. Registration probes HTTPS first without transmitting credentials. If the certificate validates normally, HTTPS is used automatically. If it is self-signed or does not match the IP, the admin must independently verify the SHA-256 fingerprint on the panel host and enter the same fingerprint. All later requests verify that exact certificate before sending credentials or bearer tokens. If the certificate changes, the connection is refused. Plain HTTP remains supported for HTTP-only panels; it is not encrypted. The API root is tried before the dashboard-prefixed route. Existing databases and older backup snapshots are migrated to add the nullable TLS fingerprint field.
