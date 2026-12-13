@@ -12,7 +12,7 @@ class TrialTests(unittest.TestCase):
         self.d=bot.open_db(self.tmp.name+"/test.sqlite3")
         with self.d:
             self.d.execute("INSERT INTO users(id) VALUES(100)")
-            self.d.execute("INSERT INTO servers VALUES(1,'http://10.0.0.1:8000','http://10.0.0.1:8000','sub.example.org','admin','secret')")
+            self.d.execute("INSERT INTO servers(id,base,api,domain,login,password) VALUES(1,'http://10.0.0.1:8000','http://10.0.0.1:8000','sub.example.org','admin','secret')")
             self.d.execute("INSERT INTO plans(server,title,bytes,days,cap,groups) VALUES(1,'Test',100000000,1,1,'[2]')")
     def tearDown(self):
         self.d.close()
@@ -128,9 +128,44 @@ class TrialTests(unittest.TestCase):
         with patch.object(b,"send"):
             b.finish_logins()
             self.assertIn(99,b.pending_logins)
-            f.set_result(s["base"])
+            f.set_result((s["base"],s["base"],None))
             b.finish_logins()
             self.assertNotIn(99,b.pending_logins)
             self.assertIsNotNone(b.row("SELECT * FROM servers WHERE base=?",(s["base"],)))
+
+    def test_https_discovery_and_pin_confirmation(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        s={"base":"http://10.0.0.2:8000","domain":"example.org","login":"admin","password":"secret"}
+        https="https://10.0.0.2:8000"
+        pin="ab"*32
+        with patch.object(bot,"tls_probe",return_value=(https,pin)),patch.object(bot.Panel,"login") as login:
+            with self.assertRaises(bot.PinRequired): b.login_panel(s)
+            login.assert_not_called()
+        with patch.object(bot.Panel,"login") as login:
+            self.assertEqual(b.login_panel({**s,"tls_pin":pin}),(https,https,pin))
+            login.assert_called_once()
+        with patch.object(bot,"tls_probe",return_value=(https,None)),patch.object(bot.Panel,"login"):
+            self.assertEqual(b.login_panel(s),(https,https,None))
+    def test_pinned_connection_rejects_changed_cert_before_password(self):
+        from unittest.mock import MagicMock
+        conn=MagicMock()
+        conn.sock.getpeercert.return_value=b"different certificate"
+        with patch.object(bot.http_client,"HTTPSConnection",return_value=conn):
+            with self.assertRaises(bot.Fault):
+                bot.pinned_http("https://10.0.0.2:8000/api/admin/token","POST",{"password":"secret"},True,None,"ab"*32)
+            conn.request.assert_not_called()
+            conn.close.assert_called_once()
+    def test_pinned_connection_accepts_matching_cert(self):
+        from unittest.mock import MagicMock
+        import hashlib
+        conn=MagicMock()
+        cert=b"certificate"
+        conn.sock.getpeercert.return_value=cert
+        conn.getresponse.return_value.status=200
+        conn.getresponse.return_value.read.return_value=b'{"access_token":"fake"}'
+        with patch.object(bot.http_client,"HTTPSConnection",return_value=conn):
+            r=bot.pinned_http("https://10.0.0.2:8000/api/admin/token","POST",{"password":"secret"},True,None,hashlib.sha256(cert).hexdigest())
+            self.assertEqual(r["access_token"],"fake")
+            conn.request.assert_called_once()
 
 if __name__=="__main__": unittest.main()
