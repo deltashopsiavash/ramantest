@@ -29,7 +29,8 @@ def http(url, method="GET", data=None, form=False, headers=None, timeout=15):
     try:
         with opener.open(Request(url, data=body, headers=h, method=method), timeout=timeout) as r:
             raw = r.read(8 * 1024 * 1024)
-            return json.loads(raw) if raw else {}
+            try: return json.loads(raw) if raw else {}
+            except ValueError: raise Fault(502) from None
     except HTTPError as e: raise Fault(e.code) from None
     except (OSError, ValueError, URLError): raise Fault() from None
 
@@ -72,8 +73,8 @@ def sub_link(raw, host):
     if not isinstance(raw,str) or not raw: raise Invalid("پنل لینک اشتراک برنگرداند.")
     u=urlsplit(raw)
     if u.scheme and u.scheme not in ("http","https"): raise Invalid("فرمت لینک پنل نامعتبر است.")
-    if not u.path or not u.path.startswith("/") or u.path=="/": raise Invalid("مسیر لینک پنل نامعتبر است.")
-    return urlunsplit(("https",host,u.path,u.query,u.fragment))
+    if not u.path or u.path=="/": raise Invalid("مسیر لینک پنل نامعتبر است.")
+    return urlunsplit(("https",host,"/"+u.path.lstrip("/"),u.query,u.fragment))
 
 class Panel:
     def __init__(self, row):
@@ -284,8 +285,8 @@ class Bot:
             return self.send(uid,"صدور تست کامل نشد. لطفاً بعداً دوباره همین پلن را انتخاب کنید.")
         with self.db:
             self.db.execute("UPDATE claims SET status='done',link=? WHERE id=?",(link,c["id"]))
-            self.db.execute("INSERT INTO outbox(uid,body) VALUES(?,?)",(self.admin,"🎁 اشتراک تست صادر شد\nآیدی عددی: "+str(uid)+"\nریمارک: "+c["remark"]+"\nپلن: "+c["title"]+"\nحجم: "+size(p["data_limit"])))
-        self.send(uid,"✅ اشتراک تست شما آماده است\nنام: "+c["remark"]+"\nحجم: "+size(p["data_limit"])+"\nلینک اشتراک:\n"+link)
+            self.db.execute("INSERT INTO outbox(uid,body) VALUES(?,?)",(self.admin,"🎁 اشتراک تست صادر شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+(self.row("SELECT username FROM users WHERE id=?",(uid,))["username"] or "ندارد")+"\nریمارک: "+c["remark"]+"\nپلن: "+c["title"]+"\nحجم: "+size(p["data_limit"])))
+        self.send(uid,"✅ اشتراک تست شما آماده است\nنام: "+c["remark"]+"\nحجم: "+size(p["data_limit"])+"\nانقضا (UTC): "+datetime.fromtimestamp(p["expire"],timezone.utc).strftime("%Y-%m-%d %H:%M")+"\nلینک اشتراک:\n"+link)
     def callback(self,uid,data):
         if data=="home": self.wizard=None if uid==self.admin else self.wizard; return self.home(uid)
         if data.startswith("h:"): return self.home(uid,int(data.split(":")[1]))
