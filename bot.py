@@ -2,7 +2,8 @@
 """Independent Persian trial subscription bot for PasarGuard."""
 import os, sys, json, sqlite3, time, re, secrets, ipaddress, logging, tempfile, hashlib, base64
 from cryptography.fernet import Fernet, InvalidToken
-import requests, threading, ssl, socket
+import requests, threading, ssl, socket, io, html
+import qrcode
 from http import client as http_client
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
@@ -11,7 +12,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.5"
+VERSION = "1.1.6"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
@@ -164,11 +165,33 @@ def size(b):
     return str(b//1000000)+" مگابایت" if b<1000000000 and b%1000000==0 else format(Decimal(b)/1000000000,"f")+" گیگابایت"
 
 def sub_link(raw, host):
-    if not isinstance(raw,str) or not raw: raise Invalid("پنل لینک اشتراک برنگرداند.")
-    u=urlsplit(raw)
-    if u.scheme and u.scheme not in ("http","https"): raise Invalid("فرمت لینک پنل نامعتبر است.")
-    if not u.path or u.path=="/": raise Invalid("مسیر لینک پنل نامعتبر است.")
-    return urlunsplit(("https",host,"/"+u.path.lstrip("/"),u.query,u.fragment))
+    if not isinstance(raw,str) or not raw or any(x.isspace() or ord(x)<32 for x in raw):
+        raise Invalid("پنل لینک اشتراک معتبر برنگرداند.")
+    try:
+        u=urlsplit(raw)
+        if u.scheme:
+            if u.scheme not in ("http","https") or not u.hostname or u.username or u.password or not u.path or u.path=="/":
+                raise ValueError()
+            u.port
+            return raw
+        if u.netloc or not u.path or u.path=="/": raise ValueError()
+        # Only relative URLs need the configured subscription authority.
+        return "https://"+host+"/"+raw.lstrip("/")
+    except ValueError: raise Invalid("فرمت لینک پنل نامعتبر است.") from None
+
+def qr_png(link):
+    code=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=10,border=4)
+    code.add_data(link)
+    code.make(fit=True)
+    stream=io.BytesIO()
+    code.make_image(fill_color="black",back_color="white").save(stream,format="PNG")
+    return stream.getvalue()
+
+def copy_markup(link):
+    if len(link)<=256:
+        return {"inline_keyboard":[[{"text":"📋 کپی لینک اشتراک","copy_text":{"text":link}}]]}
+    return None
+
 
 class Panel:
     def __init__(self, row):
@@ -267,6 +290,8 @@ def migrate(d):
     cols={r[1] for r in d.execute("PRAGMA table_info(servers)")}
     for name,definition in (("tls_pin","TEXT"),("enabled","INTEGER NOT NULL DEFAULT 1"),("deleted","INTEGER NOT NULL DEFAULT 0"),("revision","INTEGER NOT NULL DEFAULT 0")):
         if name not in cols: d.execute("ALTER TABLE servers ADD COLUMN "+name+" "+definition)
+    if "link_verified" not in {r[1] for r in d.execute("PRAGMA table_info(claims)")}:
+        d.execute("ALTER TABLE claims ADD COLUMN link_verified INTEGER NOT NULL DEFAULT 0")
     d.commit()
 
 def open_db(path):
@@ -444,6 +469,39 @@ class Bot:
         kw={"chat_id":uid,"text":str(body)[:4096],"link_preview_options":{"is_disabled":True}}
         if rows is not None: kw["reply_markup"]=kb(rows)
         return self.tg("sendMessage",**kw)
+    def send_trial(self,uid,c,link,repeat=False):
+        p=json.loads(c["payload"])
+        title="✅ اشتراک تست شما آماده است" if not repeat else "🎁 اشتراک تست قبلی شما (سهمیه این پلن تمام شده است)"
+        details=title+"\n\nریمارک: "+c["remark"]+"\nحجم: "+size(p["data_limit"])+"\nانقضا (UTC): "+datetime.fromtimestamp(p["expire"],timezone.utc).strftime("%Y-%m-%d %H:%M")
+        caption=html.escape(details)+"\n\n🔗 لینک اشتراک:\n<code>"+html.escape(link)+"</code>"
+        markup=copy_markup(link)
+        separate=len((details+"\n\n🔗 لینک اشتراک:\n"+link).encode("utf-16-le"))//2>1024
+        try:
+            png=qr_png(link)
+            fields={"chat_id":str(uid),"caption":html.escape(details) if separate else caption,"parse_mode":"HTML"}
+            if markup and not separate: fields["reply_markup"]=json.dumps(markup,ensure_ascii=False)
+            try:
+                with requests.post(self.url+"sendPhoto",data=fields,files={"photo":("subscription.png",png,"image/png")},timeout=(4,15),allow_redirects=False) as response:
+                    if response.status_code!=200 or not response.json().get("ok"): raise Fault(response.status_code)
+            except (requests.exceptions.RequestException,ValueError): raise Fault() from None
+        except (Fault,ValueError,qrcode.exceptions.DataOverflowError,OSError) as e:
+            log.warning("Trial QR delivery failed: %s",type(e).__name__)
+            separate=True
+        if separate:
+            kw={"chat_id":uid,"text":caption,"parse_mode":"HTML","link_preview_options":{"is_disabled":True}}
+            if markup: kw["reply_markup"]=markup
+            return self.tg("sendMessage",**kw)
+    def recover_trial_link(self,c):
+        if c["link_verified"] and c["link"]: return c["link"]
+        s=self.row("SELECT * FROM servers WHERE id=? AND deleted=0",(c["server"],))
+        if not s: raise Invalid("سرور اشتراک قبلی در دسترس نیست.")
+        p=json.loads(c["payload"])
+        r=Panel(s).lookup(p["username"])
+        if not r or r.get("username")!=p["username"] or r.get("note")!=p.get("note"):
+            raise Invalid("اشتراک قبلی در پنل تأیید نشد؛ مدیر بررسی کند.")
+        link=sub_link(r.get("subscription_url"),s["domain"])
+        self.write("UPDATE claims SET link=?,link_verified=1 WHERE id=?",(link,c["id"]))
+        return link
     def q(self,sql,args=()): return self.db.execute(sql,args).fetchall()
     def row(self,sql,args=()): return self.db.execute(sql,args).fetchone()
     def write(self,sql,args=()):
@@ -614,7 +672,9 @@ class Bot:
         c=reserve(self.db,uid,pid)
         if c is None: return self.send(uid,"سهمیه شما تمام شده است.")
         if c["status"]=="done":
-            return self.send(uid,"سهمیه این پلن تمام شده است. آخرین لینک ثبت‌شده:\n"+c["link"])
+            try: link=self.recover_trial_link(c)
+            except (Fault,Invalid): return self.send(uid,"سهمیه این پلن تمام شده است، اما لینک قبلی از پنل تأیید نشد؛ دوباره تلاش کنید یا به مدیر اطلاع دهید.")
+            return self.send_trial(uid,c,link,repeat=True)
         p=json.loads(c["payload"]); s=self.row("SELECT * FROM servers WHERE id=?",(c["server"],))
         try: link=Panel(s).provision(p)
         except RemarkConflict:
@@ -629,9 +689,9 @@ class Bot:
             with self.db: self.report("⚠️ خطای صدور تست\nآیدی: "+str(uid)+"\nریمارک: "+c["remark"]+"\nخطا: "+str(e))
             return self.send(uid,"صدور تست کامل نشد. لطفاً بعداً دوباره همین پلن را انتخاب کنید.")
         with self.db:
-            self.db.execute("UPDATE claims SET status='done',link=? WHERE id=?",(link,c["id"]))
+            self.db.execute("UPDATE claims SET status='done',link=?,link_verified=1 WHERE id=?",(link,c["id"]))
             self.report("🎁 اشتراک تست صادر شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+(self.row("SELECT username FROM users WHERE id=?",(uid,))["username"] or "ندارد")+"\nریمارک: "+c["remark"]+"\nپلن: "+c["title"]+"\nحجم: "+size(p["data_limit"]))
-        self.send(uid,"✅ اشتراک تست شما آماده است\nنام: "+c["remark"]+"\nحجم: "+size(p["data_limit"])+"\nانقضا (UTC): "+datetime.fromtimestamp(p["expire"],timezone.utc).strftime("%Y-%m-%d %H:%M")+"\nلینک اشتراک:\n"+link)
+        return self.send_trial(uid,c,link)
     def group_picker(self,uid,w,refresh=False):
         groups=w["options"]; selected=w["selected"]; page=w["page"]; nonce=w["nonce"]
         pages=max(1,(len(groups)+9)//10)
