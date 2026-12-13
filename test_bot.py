@@ -26,7 +26,7 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(bot.ip_base("10.121.21.34:8000"),"http://10.121.21.34:8000")
         for v in ("10.0.0.1:8000/dashboard","999.0.0.1:8000","10.0.0.1:0"):
             with self.assertRaises(bot.Invalid): bot.ip_base(v)
-        self.assertEqual(bot.sub_link("http://10.0.0.1:8000/sub/abc?q=x","sub.example.org"),"https://sub.example.org/sub/abc?q=x")
+        self.assertEqual(bot.sub_link("http://10.0.0.1:8000/sub/abc?q=x","sub.example.org"),"http://10.0.0.1:8000/sub/abc?q=x")
     def test_reserve_retry_limit_reset(self):
         a=bot.reserve(self.d,100,1)
         b=bot.reserve(self.d,100,1)
@@ -248,5 +248,46 @@ class TrialTests(unittest.TestCase):
             with self.assertRaises(bot.Invalid): b.callback(99,prefix+"t:3")
             with self.d: self.d.execute("UPDATE servers SET revision=revision+1 WHERE id=1")
             with self.assertRaises(bot.Invalid): b.callback(99,prefix+"t:2")
+
+    def test_exact_absolute_subscription_link_and_qr(self):
+        from unittest.mock import MagicMock
+        link="https://sub.example.org:8000/sub/signed.token?q=x%2Fy&v=1"
+        self.assertEqual(bot.sub_link(link,"override.example.org"),link)
+        self.assertEqual(bot.sub_link("/sub/signed.token?q=x%2Fy&v=1","sub.example.org"),"https://sub.example.org/sub/signed.token?q=x%2Fy&v=1")
+        self.assertEqual(bot.copy_markup(link)["inline_keyboard"][0][0]["copy_text"]["text"],link)
+        self.assertIsNone(bot.copy_markup("x"*257))
+        self.assertTrue(bot.qr_png(link).startswith(b"\x89PNG\r\n\x1a\n"))
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        c=bot.reserve(self.d,100,1)
+        res=MagicMock()
+        res.__enter__.return_value.status_code=200
+        res.__enter__.return_value.json.return_value={"ok":True}
+        with patch.object(bot.requests,"post",return_value=res) as post,patch.object(bot,"qr_png",wraps=bot.qr_png) as qr:
+            b.send_trial(100,c,link)
+            qr.assert_called_once_with(link)
+            data=post.call_args.kwargs["data"]
+            self.assertIn(bot.html.escape(link),data["caption"])
+            self.assertEqual(json.loads(data["reply_markup"])["inline_keyboard"][0][0]["copy_text"]["text"],link)
+    def test_recover_legacy_link_without_consuming_quota(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        c=bot.reserve(self.d,100,1)
+        p=json.loads(c["payload"])
+        link="https://sub.example.org:8000/sub/new.signed"
+        with self.d: self.d.execute("UPDATE claims SET status='done',link='https://sub.example.org/sub/old' WHERE id=?",(c["id"],))
+        with patch.object(bot.Panel,"lookup",return_value={"username":p["username"],"note":p["note"],"subscription_url":link}) as lookup,patch.object(b,"send_trial") as send:
+            b.claim(100,1)
+            self.assertEqual(send.call_args.args[2],link)
+            b.claim(100,1)
+            lookup.assert_called_once()
+            self.assertEqual(self.d.execute("SELECT count(*) FROM claims").fetchone()[0],1)
+            self.assertEqual(b.row("SELECT link_verified FROM claims WHERE id=?",(c["id"],))[0],1)
+    def test_qr_failure_keeps_copyable_text(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        c=bot.reserve(self.d,100,1)
+        link="https://sub.example.org:8000/sub/test"
+        with patch.object(bot.requests,"post",side_effect=bot.requests.exceptions.ConnectTimeout()),patch.object(b,"tg") as tg:
+            b.send_trial(100,c,link)
+            self.assertEqual(tg.call_args.args[0],"sendMessage")
+            self.assertEqual(tg.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],link)
 
 if __name__=="__main__": unittest.main()
