@@ -168,4 +168,50 @@ class TrialTests(unittest.TestCase):
             self.assertEqual(r["access_token"],"fake")
             conn.request.assert_called_once()
 
+    def test_group_permission_fallback(self):
+        p=bot.Panel(self.d.execute("SELECT * FROM servers").fetchone())
+        with patch.object(p,"call",side_effect=[bot.Fault(403),{"groups":[{"id":2,"name":"allowed"}],"total":1}]) as call:
+            self.assertEqual(p.groups(),[{"id":2,"name":"allowed","simple":True}])
+            self.assertIn("/api/groups/simple?",call.call_args.args[0])
+        with patch.object(p,"call",side_effect=bot.Fault(403)):
+            with self.assertRaisesRegex(bot.Invalid,"groups.read"): p.groups()
+    def test_server_disable_enable_delete(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        c=bot.reserve(self.d,100,1)
+        with self.d: self.d.execute("UPDATE claims SET status='done',link='https://sub.example.org/test' WHERE id=?",(c["id"],))
+        with patch.object(b,"send"):
+            b.callback(99,"a:servertoggle:1:0")
+            with self.assertRaises(bot.Invalid): bot.reserve(self.d,100,1)
+            b.callback(99,"a:servertoggle:1:1")
+            self.assertEqual(bot.reserve(self.d,100,1)["id"],c["id"])
+            b.callback(99,"a:serverconfirm:1:2")
+            self.assertEqual(b.row("SELECT deleted FROM servers WHERE id=1")[0],1)
+            self.assertEqual(b.row("SELECT password FROM servers WHERE id=1")[0],"")
+            self.assertEqual(b.row("SELECT status FROM claims WHERE id=?",(c["id"],))[0],"done")
+            self.assertEqual(b.row("SELECT active FROM plans WHERE id=1")[0],0)
+            with self.assertRaises(bot.Invalid): bot.reserve(self.d,100,1)
+    def test_server_edit_domain_and_validated_login(self):
+        from concurrent.futures import Future
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        with patch.object(b,"send"):
+            b.callback(99,"a:serveredit:1:domain")
+            b.message(99,{"text":"new.example.org"})
+            self.assertEqual(b.server_row(1)["domain"],"new.example.org")
+            r=b.server_row(1)
+            s={k:r[k] for k in ("base","domain","login","password","tls_pin")}
+            s.update(edit_id=1,revision=r["revision"],password="newpassword")
+            w={"step":"edit_password","server":s}
+            b.wizards[99]=w
+            f=Future()
+            b.pending_logins[99]=(w,s,f)
+            f.set_exception(bot.Fault(403))
+            b.finish_logins()
+            self.assertEqual(b.server_row(1)["password"],"secret")
+            f=Future()
+            b.pending_logins[99]=(w,s,f)
+            f.set_result((s["base"],s["base"],None))
+            b.finish_logins()
+            self.assertEqual(b.server_row(1)["password"],"newpassword")
+            self.assertEqual(b.row("SELECT server FROM plans WHERE id=1")[0],1)
+
 if __name__=="__main__": unittest.main()
