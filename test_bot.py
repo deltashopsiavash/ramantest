@@ -292,4 +292,40 @@ class TrialTests(unittest.TestCase):
             self.assertEqual(tg.call_args.args[0],"sendMessage")
             self.assertEqual(tg.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],link)
 
+    def test_reports_to_every_admin_and_retry(self):
+        from concurrent.futures import Future
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        with self.d: self.d.execute("INSERT INTO admins VALUES(101)")
+        with self.d: b.report("test report")
+        b.queue(100,"broadcast")
+        failed=Future(); failed.set_exception(bot.Fault(403))
+        passed=Future(); passed.set_result({"message_id":50})
+        broadcast=Future()
+        with patch.object(b.report_workers,"submit",side_effect=[failed,passed]) as report_submit,patch.object(b.delivery,"submit",return_value=broadcast):
+            b.drain()
+            self.assertEqual(report_submit.call_count,2)
+            self.assertEqual(len(b.inflight),3)
+            b.drain()
+            self.assertEqual(b.row("SELECT last_error FROM outbox WHERE uid=99")[0],"HTTP 403")
+            self.assertEqual(b.row("SELECT attempts FROM outbox WHERE uid=99")[0],1)
+            self.assertIsNone(b.row("SELECT id FROM outbox WHERE uid=101"))
+            self.assertEqual(b.get("report_error:99"),"HTTP 403")
+            self.assertTrue(b.get("report_last:101"))
+        with patch.object(b,"send"),patch.object(b,"drain"):
+            b.callback(99,"a:reportretry")
+            self.assertEqual(b.row("SELECT next FROM outbox WHERE uid=99")[0],0)
+            b.callback(99,"a:reporttest")
+            self.assertEqual(b.row("SELECT count(*) FROM outbox WHERE uid=99")[0],2)
+    def test_new_trial_report_committed_before_delivery(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        with self.d: self.d.execute("INSERT INTO admins VALUES(101)")
+        link="https://sub.example.org:8000/sub/test"
+        with patch.object(bot.Panel,"provision",return_value=link),patch.object(b,"send_trial"),patch.object(b,"drain"):
+            b.claim(100,1)
+            rows=self.d.execute("SELECT uid,kind,body FROM outbox ORDER BY uid").fetchall()
+            self.assertEqual([r["uid"] for r in rows],[99,101])
+            self.assertTrue(all(r["kind"]=="report" and "اشتراک تست جدید" in r["body"] for r in rows))
+            b.claim(100,1)
+            self.assertEqual(self.d.execute("SELECT count(*) FROM outbox").fetchone()[0],2)
+
 if __name__=="__main__": unittest.main()
