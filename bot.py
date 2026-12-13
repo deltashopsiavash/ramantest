@@ -11,7 +11,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.3"
+VERSION = "1.1.4"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
@@ -632,6 +632,59 @@ class Bot:
             self.db.execute("UPDATE claims SET status='done',link=? WHERE id=?",(link,c["id"]))
             self.report("🎁 اشتراک تست صادر شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+(self.row("SELECT username FROM users WHERE id=?",(uid,))["username"] or "ندارد")+"\nریمارک: "+c["remark"]+"\nپلن: "+c["title"]+"\nحجم: "+size(p["data_limit"]))
         self.send(uid,"✅ اشتراک تست شما آماده است\nنام: "+c["remark"]+"\nحجم: "+size(p["data_limit"])+"\nانقضا (UTC): "+datetime.fromtimestamp(p["expire"],timezone.utc).strftime("%Y-%m-%d %H:%M")+"\nلینک اشتراک:\n"+link)
+    def group_picker(self,uid,w,refresh=False):
+        groups=w["options"]; selected=w["selected"]; page=w["page"]; nonce=w["nonce"]
+        pages=max(1,(len(groups)+9)//10)
+        page=max(0,min(page,pages-1)); w["page"]=page
+        prefix="a:g:"+nonce+":"
+        rows=one([(("✅ " if g["id"] in selected else "⬜ ")+str(g["name"])[:55],prefix+"t:"+str(g["id"])) for g in groups[page*10:(page+1)*10]])
+        nav=[]
+        if page>0: nav.append(("◀️ قبلی",prefix+"p:"+str(page-1)))
+        if page+1<pages: nav.append(("بعدی ▶️",prefix+"p:"+str(page+1)))
+        if nav: rows.append(nav)
+        rows.append([("✅ انتخاب همه",prefix+"all"),("❎ لغو انتخاب‌ها",prefix+"none")])
+        rows+=one([("✅ تأیید و ادامه ("+str(len(selected))+")",prefix+"ok"),("🔙 بازگشت",prefix+"back")])
+        body="🗂 انتخاب گروه‌های پاسارگارد\n\nروی گروه‌های موردنظر بزنید؛ انتخاب مجدد، تیک را حذف می‌کند.\nتعداد انتخاب‌شده: "+str(len(selected))+" از "+str(len(groups))+"\nصفحه "+str(page+1)+" از "+str(pages)
+        if any(g.get("simple") for g in groups): body+="\nگروه‌های دارای inbound فعال را انتخاب کنید."
+        if refresh and w.get("message_id"):
+            try:
+                return self.tg("editMessageText",chat_id=uid,message_id=w["message_id"],text=body,reply_markup=kb(rows))
+            except Fault as e:
+                if e.status==400: return
+                raise
+        msg=self.send(uid,body,rows)
+        if isinstance(msg,dict): w["message_id"]=msg.get("message_id")
+        return msg
+    def group_callback(self,uid,a):
+        w=self.wizard
+        if not w or w.get("step")!="groups" or len(a)<4 or w.get("nonce")!=a[2]:
+            raise Invalid("این منوی انتخاب گروه قدیمی است؛ دوباره افزودن پلن را باز کنید.")
+        server=self.server_row(w["sid"])
+        if not server["enabled"] or server["revision"]!=w["revision"]:
+            self.wizard=None
+            raise Invalid("تنظیمات سرور تغییر کرده؛ پلن را از ابتدا اضافه کنید.")
+        action=a[3]
+        allowed={g["id"] for g in w["options"]}
+        if action=="t":
+            gid=int(a[4])
+            if gid not in allowed: raise Invalid("گروه معتبر نیست.")
+            if gid in w["selected"]: w["selected"].remove(gid)
+            else: w["selected"].add(gid)
+        elif action=="p": w["page"]=int(a[4])
+        elif action=="all": w["selected"]=set(allowed)
+        elif action=="none": w["selected"].clear()
+        elif action=="back":
+            self.wizard=None
+            return self.callback(uid,"a:addplan")
+        elif action=="ok":
+            if not w["selected"]: raise Invalid("حداقل یک گروه را انتخاب کنید.")
+            ids=[g["id"] for g in w["options"] if g["id"] in w["selected"]]
+            if w.get("message_id"):
+                try: self.tg("editMessageReplyMarkup",chat_id=uid,message_id=w["message_id"],reply_markup=kb([]))
+                except Fault: pass
+            return self.ask("title","نام پلن تست را وارد کنید.",sid=w["sid"],groups=ids,revision=w["revision"])
+        else: raise Invalid("گزینه معتبر نیست.")
+        return self.group_picker(uid,w,refresh=True)
     def callback(self,uid,data):
         self.actor=uid
         if data=="home": self.wizard=None; return self.home(uid)
@@ -643,8 +696,9 @@ class Bot:
             if b: return self.send(uid,b["body"])
             return self.home(uid)
         if not data.startswith("a:") or not self.is_admin(uid): return
-        self.wizard=None
         a=data.split(":"); action=a[1]
+        if action=="g": return self.group_callback(uid,a)
+        self.wizard=None
         if action=="home": return self.admin_home()
         if action=="backup": return self.backup_menu()
         if action=="backupauto": return self.ask("backupauto","فاصله بکاپ خودکار به دقیقه؟ 120 یعنی هر دو ساعت؛ 0 برای غیرفعال کردن.")
@@ -708,8 +762,9 @@ class Bot:
             if not r["enabled"]: raise Invalid("سرور غیرفعال است.")
             groups=Panel(r).groups()
             if not groups: raise Invalid("هیچ گروه فعال دارای inbound در پنل یافت نشد.")
-            note="\nپنل فقط لیست ساده را مجاز کرده است؛ گروه فعال دارای inbound را انتخاب کنید." if any(g.get("simple") for g in groups) else ""
-            return self.ask("groups","آیدی گروه‌های مورد نظر (با کاما جدا کنید):\n"+"\n".join(str(g["id"])+" : "+g["name"] for g in groups)[:3300]+note,sid=sid,allowed=[g["id"] for g in groups],revision=r["revision"])
+            options=list({g["id"]:g for g in groups}.values())
+            self.wizard={"step":"groups","sid":sid,"revision":r["revision"],"options":options,"selected":set(),"page":0,"nonce":secrets.token_hex(5)}
+            return self.group_picker(uid,self.wizard)
         if action=="edit":
             prompts={"title":"نام جدید پلن؟","bytes":"حجم جدید به گیگ؛ 0.1 = 100 مگابایت","days":"مدت جدید به روز؟","cap":"محدودیت جدید هر کاربر؟"}
             return self.ask("edit",prompts[a[3]],pid=int(a[2]),field=a[3])
@@ -812,10 +867,7 @@ class Bot:
             self.pending_logins[uid]=(w,s,self.panel_workers.submit(self.login_panel,s))
             return self.send(uid,"🔄 در حال بررسی اتصال به پنل...",one([("❌ لغو","a:home")]))
         if step=="groups":
-            try: ids=list(dict.fromkeys(int(x.strip()) for x in text.replace("،",",").split(",")))
-            except ValueError: raise Invalid("آیدی گروه‌ها را با کاما جدا کنید.")
-            if not ids or any(i not in w["allowed"] for i in ids): raise Invalid("گروه معتبر انتخاب کنید.")
-            return self.ask("title","نام پلن تست را وارد کنید.",sid=w["sid"],groups=ids,revision=w["revision"])
+            return self.send(uid,"گروه‌ها را از دکمه‌های شیشه‌ای انتخاب و سپس تأیید کنید.")
         if step=="title":
             if len(text)>45: raise Invalid("نام حداکثر ۴۵ حرف.")
             return self.ask("bytes","حجم به گیگابایت؛ 0.1 = 100 مگابایت، 0.2 = 200 مگابایت.",sid=w["sid"],groups=w["groups"],title=text,revision=w["revision"])
