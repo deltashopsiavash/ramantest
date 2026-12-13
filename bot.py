@@ -11,7 +11,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
@@ -194,17 +194,36 @@ class Panel:
             if e.status!=401: raise
             self.login()
             return http(self.base+path,method,data,headers={"Authorization":"Bearer "+self.token},pin=self.pin)
-    def groups(self):
+    def group_list(self,simple=False):
         out=[]; offset=0
+        path="/api/groups/simple" if simple else "/api/groups"
         while True:
-            r=self.call("/api/groups?"+urlencode({"offset":offset,"limit":100}))
+            r=self.call(path+"?"+urlencode({"offset":offset,"limit":100}))
             items=r.get("groups",[]) if isinstance(r,dict) else r
             if not isinstance(items,list): raise Fault(502)
-            out.extend(g for g in items if not g.get("is_disabled") and g.get("inbound_tags"))
+            for g in items:
+                if not isinstance(g,dict) or not isinstance(g.get("id"),int) or not g.get("name"): continue
+                if g.get("is_disabled") or ("inbound_tags" in g and not g["inbound_tags"]): continue
+                out.append(g)
             offset+=len(items)
             if not items or offset>= (r.get("total",offset) if isinstance(r,dict) else offset) or len(items)<100: break
             if offset>10000: raise Invalid("تعداد گروه‌ها بیش از محدوده است.")
         return out
+    def groups(self):
+        try: return self.group_list()
+        except Fault as e:
+            if e.status not in (403,404,405): raise
+        # The lightweight endpoint has its own permission and applies the same
+        # allowed-group scope. Never invent or bypass restricted group IDs.
+        try:
+            groups=self.group_list(simple=True)
+            return [{**g,"simple":True} for g in groups]
+        except Fault as e:
+            if e.status==403:
+                raise Invalid("پنل اجازه مشاهده گروه‌ها را نمی‌دهد (403). در نقش ادمین پنل دسترسی groups.read یا groups.read_simple و گروه‌های مجاز را فعال کنید. برای صدور تست users.create و users.read نیز لازم است؛ سپس دوباره تلاش کنید.")
+            if e.status in (404,405):
+                raise Invalid("مسیر لیست گروه‌ها در این نسخه پنل در دسترس نیست یا دسترسی آن محدود است؛ دسترسی groups.read را بررسی کنید.")
+            raise
     def lookup(self,name):
         for path in ("/api/user/by-username/","/api/user/"):
             try:
@@ -245,9 +264,10 @@ CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, body TEXT NOT NULL, next INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0);
 """
 def migrate(d):
-    if "tls_pin" not in {r[1] for r in d.execute("PRAGMA table_info(servers)")}:
-        d.execute("ALTER TABLE servers ADD COLUMN tls_pin TEXT")
-        d.commit()
+    cols={r[1] for r in d.execute("PRAGMA table_info(servers)")}
+    for name,definition in (("tls_pin","TEXT"),("enabled","INTEGER NOT NULL DEFAULT 1"),("deleted","INTEGER NOT NULL DEFAULT 0"),("revision","INTEGER NOT NULL DEFAULT 0")):
+        if name not in cols: d.execute("ALTER TABLE servers ADD COLUMN "+name+" "+definition)
+    d.commit()
 
 def open_db(path):
     d=sqlite3.connect(path)
@@ -262,9 +282,9 @@ def reserve(d, uid, pid):
     with d:
         d.execute("BEGIN IMMEDIATE")
         user=d.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
-        p=d.execute("SELECT * FROM plans WHERE id=? AND active=1",(pid,)).fetchone()
+        p=d.execute("SELECT p.* FROM plans p JOIN servers s ON s.id=p.server WHERE p.id=? AND p.active=1 AND s.enabled=1 AND s.deleted=0",(pid,)).fetchone()
         if not user or user["blocked"]: raise Invalid("دسترسی شما محدود شده است.")
-        if not p: raise Invalid("این پلن دیگر فعال نیست.")
+        if not p: raise Invalid("این پلن یا سرور آن در حال حاضر فعال نیست.")
         pending=d.execute("SELECT * FROM claims WHERE uid=? AND plan=? AND status='pending' ORDER BY id LIMIT 1",(uid,pid)).fetchone()
         if pending: return pending
         used=d.execute("SELECT count(*) FROM claims WHERE uid=? AND plan=? AND epoch=? AND status='done'",(uid,pid,user["epoch"])).fetchone()[0]
@@ -448,6 +468,14 @@ class Bot:
         r=self.row("SELECT * FROM outbox WHERE next<=? ORDER BY id LIMIT 1",(now,))
         if r:
             self.inflight=(r,self.delivery.submit(self.send,r["uid"],r["body"]))
+    def start_edit_login(self,uid,s):
+        r=self.server_row(s["edit_id"])
+        if r["revision"]!=s["revision"]: raise Invalid("تنظیمات سرور تغییر کرده؛ دوباره وارد منو شوید.")
+        if uid in self.pending_logins: raise Invalid("بررسی قبلی هنوز در حال انجام است.")
+        w={"step":"edit_password","server":s}
+        self.wizard=w
+        self.pending_logins[uid]=(w,s,self.panel_workers.submit(self.login_panel,s))
+        return self.send(uid,"🔄 در حال بررسی تنظیمات جدید؛ اطلاعات قبلی تا تأیید ورود حفظ می‌شوند.",one([("❌ لغو","a:home")]))
     def login_panel(self,s):
         if s.get("tls_pin"):
             base="https://"+urlsplit(s["base"]).netloc
@@ -476,6 +504,15 @@ class Bot:
             except Exception:
                 self.send(uid,"خطای بررسی پنل؛ دوباره تلاش کنید.")
             else:
+                if s.get("edit_id"):
+                    r=self.row("SELECT * FROM servers WHERE id=? AND deleted=0 AND revision=?",(s["edit_id"],s["revision"]))
+                    if not r:
+                        self.wizard=None; self.send(uid,"تنظیمات سرور تغییر کرده؛ تغییر جدید ذخیره نشد."); continue
+                    if urlsplit(r["base"]).netloc!=urlsplit(base).netloc and self.row("SELECT 1 FROM claims WHERE server=? AND status='pending' LIMIT 1",(r["id"],)):
+                        self.wizard=None; self.send(uid,"درخواست صدور نیمه‌تمام ایجاد شده؛ تغییر IP ذخیره نشد."); continue
+                    self.write("UPDATE servers SET base=?,api=?,domain=?,login=?,password=?,tls_pin=?,revision=revision+1 WHERE id=?",(base,api,s["domain"],s["login"],s["password"],pin,r["id"]))
+                    self.send(uid,"✅ تنظیمات سرور تغییر کرد و ورود API تأیید شد.")
+                    self.server_menu(r["id"]); continue
                 self.write("INSERT INTO servers(base,api,domain,login,password,tls_pin) VALUES(?,?,?,?,?,?)",(base,api,s["domain"],s["login"],s["password"],pin))
                 self.wizard=None
                 self.send(uid,"✅ سرور ثبت شد و ورود API تأیید شد.")
@@ -510,6 +547,27 @@ class Bot:
     def servers(self):
         self.wizard=None
         self.send(self.admin,"تنظیمات سرور",one([("➕ افزودن سرور","a:addserver"),("➕ افزودن پلن","a:addplan"),("📋 پلن‌های اضافه‌شده","a:plans"),("🔄 ریست تمامی کاربران","a:resetall"),("🖥 سرورهای ثبت‌شده","a:serverlist"),BACK[0]]))
+    def serverlist(self,page=0):
+        page=max(0,page)
+        rows=self.q("SELECT * FROM servers WHERE deleted=0 ORDER BY id LIMIT 15 OFFSET ?",(page*15,))
+        total=self.row("SELECT count(*) n FROM servers WHERE deleted=0")["n"]
+        buttons=one([(("🟢 " if r["enabled"] else "🔴 ")+urlsplit(r["base"]).netloc,"a:server:"+str(r["id"])) for r in rows])
+        nav=[]
+        if page: nav.append(("قبلی","a:serverlist:"+str(page-1)))
+        if (page+1)*15<total: nav.append(("بعدی","a:serverlist:"+str(page+1)))
+        if nav: buttons.append(nav)
+        return self.send(self.admin,"سرورهای ثبت‌شده: "+str(total),buttons+one([("🔙 بازگشت","a:servers")]))
+    def server_row(self,sid):
+        r=self.row("SELECT * FROM servers WHERE id=? AND deleted=0",(sid,))
+        if not r: raise Invalid("سرور یافت نشد یا حذف شده است.")
+        return r
+    def server_menu(self,sid):
+        r=self.server_row(sid); s=str(sid)
+        n=self.row("SELECT count(*) n FROM plans WHERE server=? AND active=1",(sid,))["n"]
+        body="🖥 تنظیمات سرور\nIP و پورت: "+urlsplit(r["base"]).netloc+"\nدامنه ساب: "+r["domain"]+"\nنام کاربری: "+r["login"]+"\nرمز: ••••••••\nپروتکل: "+urlsplit(r["api"]).scheme.upper()+"\nوضعیت: "+("فعال 🟢" if r["enabled"] else "غیرفعال 🔴")+"\nپلن‌ها: "+str(n)
+        rows=one([("✏️ تغییر IP و پورت","a:serveredit:"+s+":base"),("✏️ تغییر دامنه ساب","a:serveredit:"+s+":domain"),("✏️ تغییر نام کاربری","a:serveredit:"+s+":login"),("🔑 تغییر رمز عبور","a:serveredit:"+s+":password"),("🔴 غیرفعال کردن" if r["enabled"] else "🟢 فعال کردن","a:servertoggle:"+s+":"+str(r["revision"])),("🗑 حذف سرور","a:serverdelete:"+s),("🔙 بازگشت","a:serverlist")])
+        self.wizard=None
+        return self.send(self.admin,body,rows)
     def plans(self):
         rows=one([(r["title"],"a:plan:"+str(r["id"])) for r in self.q("SELECT * FROM plans WHERE active=1 ORDER BY id")])
         self.send(self.admin,"پلن‌های فعال",rows+one([("🔙 بازگشت","a:servers")]))
@@ -549,7 +607,7 @@ class Bot:
         self.wizard={"step":step,**data}
         self.send(self.admin,prompt,one([("❌ لغو","a:home")]))
     def trial(self,uid):
-        rows=self.q("SELECT * FROM plans WHERE active=1 ORDER BY id")
+        rows=self.q("SELECT p.* FROM plans p JOIN servers s ON s.id=p.server WHERE p.active=1 AND s.enabled=1 AND s.deleted=0 ORDER BY p.id")
         if not rows: return self.send(uid,"در حال حاضر اشتراک تست فعال نیست.")
         self.send(uid,"پلن تست رایگان را انتخاب کنید.",one([(r["title"]+" | "+size(r["bytes"])+" | "+str(r["days"])+" روز","claim:"+str(r["id"])) for r in rows]+[("🔙 بازگشت","home")]))
     def claim(self,uid,pid,retries=0):
@@ -616,19 +674,42 @@ class Bot:
         if action=="users": return self.users(int(a[2]))
         if action=="user": return self.user(int(a[2]))
         if action=="plan": return self.plan(int(a[2]))
-        if action=="serverlist":
-            return self.send(uid,"\n".join(str(r["id"])+" | "+r["base"]+"/dashboard | "+r["domain"] for r in self.q("SELECT * FROM servers")) or "سروری ثبت نشده.",one([("🔙 بازگشت","a:servers")]))
+        if action=="serverlist": return self.serverlist(int(a[2]) if len(a)>2 else 0)
+        if action=="server": return self.server_menu(int(a[2]))
+        if action=="serveredit":
+            r=self.server_row(int(a[2]))
+            field=a[3]
+            prompts={"base":"IP و پورت جدید را بدون /dashboard وارد کنید. گروه‌های پنل جدید باید با پلن‌های فعلی سازگار باشند.","domain":"دامنه جدید لینک ساب را بدون پورت وارد کنید؛ فقط لینک‌های بعدی تغییر می‌کنند.","login":"نام کاربری جدید پنل را وارد کنید؛ سپس رمز حساب را وارد خواهید کرد.","password":"رمز عبور جدید پنل را وارد کنید."}
+            if field not in prompts: raise Invalid("فیلد نامعتبر.")
+            return self.ask("serveredit",prompts[field],sid=r["id"],revision=r["revision"],field=field)
+        if action=="servertoggle":
+            r=self.server_row(int(a[2]))
+            if r["revision"]!=int(a[3]): raise Invalid("این منو قدیمی است؛ مجدداً وارد تنظیمات سرور شوید.")
+            self.write("UPDATE servers SET enabled=1-enabled,revision=revision+1 WHERE id=?",(r["id"],))
+            return self.server_menu(r["id"])
+        if action=="serverdelete":
+            r=self.server_row(int(a[2]))
+            return self.send(uid,"سرور از ربات حذف می‌شود و پلن‌های آن دیگر نمایش داده نمی‌شوند. اشتراک‌های صادرشده در پاسارگارد حذف نمی‌شوند. مطمئن هستید؟",one([("✅ تأیید حذف","a:serverconfirm:"+str(r["id"])+":"+str(r["revision"])),("❌ لغو","a:server:"+str(r["id"]))]))
+        if action=="serverconfirm":
+            r=self.server_row(int(a[2]))
+            if r["revision"]!=int(a[3]): raise Invalid("تنظیمات سرور تغییر کرده؛ دوباره تأیید کنید.")
+            with self.db:
+                self.db.execute("UPDATE servers SET deleted=1,enabled=0,login='',password='',tls_pin=NULL,revision=revision+1 WHERE id=?",(r["id"],))
+                self.db.execute("UPDATE plans SET active=0 WHERE server=?",(r["id"],))
+            self.send(uid,"✅ سرور از ربات حذف شد؛ اشتراک‌های قبلی دست‌نخورده هستند.")
+            return self.serverlist()
         if action=="addserver": return self.ask("ip","IP و پورت سرور را وارد کنید؛ مثل 10.121.21.34:8000\n/dashboard را وارد نکنید. اتصال HTTP رمزنگاری ندارد؛ فقط شبکه مورد اعتماد.")
         if action=="addplan":
-            rows=self.q("SELECT * FROM servers ORDER BY id")
-            if not rows: raise Invalid("ابتدا سرور اضافه کنید.")
+            rows=self.q("SELECT * FROM servers WHERE enabled=1 AND deleted=0 ORDER BY id")
+            if not rows: raise Invalid("ابتدا یک سرور فعال ثبت کنید.")
             return self.send(uid,"سرور پلن را انتخاب کنید.",one([(r["base"],"a:choose:"+str(r["id"])) for r in rows]+[("🔙 بازگشت","a:servers")]))
         if action=="choose":
-            sid=int(a[2]); r=self.row("SELECT * FROM servers WHERE id=?",(sid,))
-            if not r: raise Invalid("سرور یافت نشد.")
+            sid=int(a[2]); r=self.server_row(sid)
+            if not r["enabled"]: raise Invalid("سرور غیرفعال است.")
             groups=Panel(r).groups()
             if not groups: raise Invalid("هیچ گروه فعال دارای inbound در پنل یافت نشد.")
-            return self.ask("groups","آیدی گروه‌های مورد نظر (با کاما جدا کنید):\n"+"\n".join(str(g["id"])+" : "+g["name"] for g in groups)[:3500],sid=sid,allowed=[g["id"] for g in groups])
+            note="\nپنل فقط لیست ساده را مجاز کرده است؛ گروه فعال دارای inbound را انتخاب کنید." if any(g.get("simple") for g in groups) else ""
+            return self.ask("groups","آیدی گروه‌های مورد نظر (با کاما جدا کنید):\n"+"\n".join(str(g["id"])+" : "+g["name"] for g in groups)[:3300]+note,sid=sid,allowed=[g["id"] for g in groups],revision=r["revision"])
         if action=="edit":
             prompts={"title":"نام جدید پلن؟","bytes":"حجم جدید به گیگ؛ 0.1 = 100 مگابایت","days":"مدت جدید به روز؟","cap":"محدودیت جدید هر کاربر؟"}
             return self.ask("edit",prompts[a[3]],pid=int(a[2]),field=a[3])
@@ -685,6 +766,30 @@ class Bot:
                 self.db.execute("UPDATE users SET blocked=0 WHERE id=?",(target,))
             self.send(uid,"✅ ادمین اضافه شد. اگر هنوز ربات را استارت نکرده باید /start بزند.")
             return self.admin_menu()
+        if step=="serveredit":
+            r=self.server_row(w["sid"])
+            if r["revision"]!=w["revision"]: raise Invalid("تنظیمات توسط ادمین دیگری تغییر کرده؛ دوباره وارد منو شوید.")
+            field=w["field"]
+            if field=="domain":
+                self.write("UPDATE servers SET domain=?,revision=revision+1 WHERE id=?",(domain(text),r["id"]))
+                return self.server_menu(r["id"])
+            s={k:r[k] for k in ("base","domain","login","password","tls_pin")}
+            s["edit_id"]=r["id"]; s["revision"]=r["revision"]
+            if field=="base":
+                if self.row("SELECT 1 FROM claims WHERE server=? AND status='pending' LIMIT 1",(r["id"],)):
+                    raise Invalid("درخواست صدور نیمه‌تمام وجود دارد؛ قبل از تغییر IP آن را تعیین تکلیف کنید.")
+                s["base"]=ip_base(text); s["tls_pin"]=None
+            elif field=="login":
+                s["login"]=text
+                return self.ask("edit_password","رمز عبور حساب جدید را وارد کنید.",server=s)
+            elif field=="password":
+                self.ack.submit(self.delete_password_message,uid,m["message_id"])
+                s["password"]=text
+            else: raise Invalid("فیلد نامعتبر.")
+            return self.start_edit_login(uid,s)
+        if step=="edit_password":
+            self.ack.submit(self.delete_password_message,uid,m["message_id"])
+            return self.start_edit_login(uid,{**w["server"],"password":text})
         if step=="ip": return self.ask("domain","دامنه لینک ساب را بدون پورت و بدون https:// وارد کنید.",base=ip_base(text))
         if step=="domain": return self.ask("login","نام کاربری پنل را وارد کنید.",base=w["base"],domain=domain(text))
         if step=="login": return self.ask("password","رمز عبور پنل را وارد کنید. تلاش می‌شود پیام رمز حذف شود.",base=w["base"],domain=w["domain"],login=text)
@@ -692,6 +797,7 @@ class Bot:
             supplied=text.lower().replace(":","").replace(" ","")
             if not secrets.compare_digest(supplied,w["pin"]): raise Invalid("اثر انگشت مطابقت ندارد؛ دوباره بررسی کنید یا لغو کنید.")
             s={**w["server"],"tls_pin":w["pin"]}
+            if s.get("edit_id"): return self.start_edit_login(uid,s)
             # Return to password step on failed authentication; never persist the password until success.
             w={"step":"password","base":s["base"],"domain":s["domain"],"login":s["login"],"tls_pin":s["tls_pin"]}
             self.wizard=w
@@ -709,13 +815,15 @@ class Bot:
             try: ids=list(dict.fromkeys(int(x.strip()) for x in text.replace("،",",").split(",")))
             except ValueError: raise Invalid("آیدی گروه‌ها را با کاما جدا کنید.")
             if not ids or any(i not in w["allowed"] for i in ids): raise Invalid("گروه معتبر انتخاب کنید.")
-            return self.ask("title","نام پلن تست را وارد کنید.",sid=w["sid"],groups=ids)
+            return self.ask("title","نام پلن تست را وارد کنید.",sid=w["sid"],groups=ids,revision=w["revision"])
         if step=="title":
             if len(text)>45: raise Invalid("نام حداکثر ۴۵ حرف.")
-            return self.ask("bytes","حجم به گیگابایت؛ 0.1 = 100 مگابایت، 0.2 = 200 مگابایت.",sid=w["sid"],groups=w["groups"],title=text)
-        if step=="bytes": return self.ask("days","چند روز اعتبار داشته باشد؟",sid=w["sid"],groups=w["groups"],title=w["title"],bytes=volume(text))
-        if step=="days": return self.ask("cap","هر کاربر چند بار بتواند این پلن را دریافت کند؟",sid=w["sid"],groups=w["groups"],title=w["title"],bytes=w["bytes"],days=number(text,1,3650))
+            return self.ask("bytes","حجم به گیگابایت؛ 0.1 = 100 مگابایت، 0.2 = 200 مگابایت.",sid=w["sid"],groups=w["groups"],title=text,revision=w["revision"])
+        if step=="bytes": return self.ask("days","چند روز اعتبار داشته باشد؟",sid=w["sid"],groups=w["groups"],title=w["title"],bytes=volume(text),revision=w["revision"])
+        if step=="days": return self.ask("cap","هر کاربر چند بار بتواند این پلن را دریافت کند؟",sid=w["sid"],groups=w["groups"],title=w["title"],bytes=w["bytes"],days=number(text,1,3650),revision=w["revision"])
         if step=="cap":
+            r=self.server_row(w["sid"])
+            if not r["enabled"] or r["revision"]!=w["revision"]: raise Invalid("سرور یا تنظیمات آن تغییر کرده؛ پلن را از ابتدا اضافه کنید.")
             self.write("INSERT INTO plans(server,title,bytes,days,cap,groups) VALUES(?,?,?,?,?,?)",(w["sid"],w["title"],w["bytes"],w["days"],number(text),json.dumps(w["groups"])))
             self.wizard=None; self.send(uid,"✅ پلن ثبت شد."); return self.plans()
         if step=="edit":
