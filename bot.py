@@ -2,13 +2,15 @@
 """Independent Persian trial subscription bot for PasarGuard."""
 import os, sys, json, sqlite3, time, re, secrets, ipaddress, logging, tempfile, hashlib, base64
 from cryptography.fernet import Fernet, InvalidToken
+import requests, threading
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, timedelta
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
@@ -16,27 +18,53 @@ CONFIG = os.environ.get("RAMAN_CONFIG", "/etc/ramantest/config.json")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("ramantest")
 class Fault(Exception):
-    def __init__(self, status=0):
+    def __init__(self, status=0, detail=""):
         self.status = status
-        super().__init__("HTTP " + str(status) if status else "connection failure")
+        super().__init__(detail or ("HTTP " + str(status) if status else "connection failure"))
 class Invalid(Exception): pass
 class RemarkConflict(Exception): pass
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs): return None
 opener = build_opener(NoRedirect())
+_connections=threading.local()
 def http(url, method="GET", data=None, form=False, headers=None, timeout=15):
-    h = {"Accept":"application/json", **(headers or {})}
-    body = None
-    if data is not None:
-        h["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
-        body = (urlencode(data) if form else json.dumps(data)).encode()
+    # Reuse TCP/TLS for Telegram; panel IP traffic must not use a system proxy.
+    telegram=urlsplit(url).hostname=="api.telegram.org"
+    if not hasattr(_connections,"sessions"): _connections.sessions={}
+    session=_connections.sessions.get(telegram)
+    if session is None:
+        session=requests.Session()
+        session.trust_env=telegram
+        _connections.sessions[telegram]=session
+    label="تلگرام" if telegram else "پنل "+str(urlsplit(url).netloc)
+    path=urlsplit(url).path if not telegram else urlsplit(url).path.rsplit("/",1)[-1]
+    started=time.monotonic()
     try:
-        with opener.open(Request(url, data=body, headers=h, method=method), timeout=timeout) as r:
-            raw = r.read(8 * 1024 * 1024)
-            try: return json.loads(raw) if raw else {}
-            except ValueError: raise Fault(502) from None
-    except HTTPError as e: raise Fault(e.code) from None
-    except (OSError, ValueError, URLError): raise Fault() from None
+        with session.request(method,url,data=data if form else None,json=data if not form else None,
+                             headers={"Accept":"application/json",**(headers or {})},
+                             timeout=(4,timeout) if telegram else (4,7),allow_redirects=False) as response:
+            if 300<=response.status_code<400:
+                raise Fault(response.status_code,label+" مسیر HTTP را تغییر می‌دهد؛ آدرس یا تنظیمات SSL پنل را بررسی کنید.")
+            if response.status_code>=400:
+                raise Fault(response.status_code,label+" HTTP "+str(response.status_code))
+            try: return response.json() if response.content else {}
+            except ValueError: raise Fault(502,label+" پاسخ JSON معتبر نداد.") from None
+    except requests.exceptions.SSLError: raise Fault(0,label+" خطای TLS/SSL") from None
+    except requests.exceptions.ConnectTimeout: raise Fault(0,label+" زمان اتصال تمام شد؛ IP، پورت، فایروال و مسیر شبکه بررسی شود.") from None
+    except requests.exceptions.ReadTimeout: raise Fault(0,label+" در مهلت مقرر پاسخ نداد.") from None
+    except requests.exceptions.ConnectionError as e:
+        # Never log the exception string: Telegram URL contains the bot token.
+        reason=str(e).lower()
+        if "refused" in reason: message="اتصال رد شد؛ سرویس روی این IP و پورت گوش نمی‌دهد."
+        elif "no route" in reason or "unreachable" in reason: message="مسیر شبکه در دسترس نیست."
+        elif "reset" in reason or "remote end closed" in reason: message="اتصال از سمت سرور بسته شد؛ پروتکل HTTP و پورت را بررسی کنید."
+        elif "name resolution" in reason or "getaddrinfo" in reason: message="خطای DNS."
+        else: message="اتصال برقرار نشد؛ IP، پورت و مسیر شبکه را بررسی کنید."
+        raise Fault(0,label+" "+message) from None
+    except requests.exceptions.RequestException: raise Fault(0,label+" خطای درخواست شبکه") from None
+    finally:
+        elapsed=time.monotonic()-started
+        if elapsed>2 and path!="getUpdates": log.info("Slow network: %s %s %.2fs",label,path.split("/")[1] if not telegram and "/" in path else path,elapsed)
 
 def ip_base(value):
     m = re.fullmatch(r"([0-9.]+):([0-9]{1,5})", value.strip())
@@ -95,7 +123,7 @@ class Panel:
             except Fault as e:
                 if discover and e.status in (404,405,502): continue
                 raise
-        raise Fault(404)
+        raise Fault(404,"مسیر API ورود پنل پیدا نشد؛ IP، پورت و نسخه پنل را بررسی کنید.")
     def call(self,path,method="GET",data=None):
         if not self.token: self.login()
         try: return http(self.base+path,method,data,headers={"Authorization":"Bearer "+self.token})
@@ -192,6 +220,9 @@ BACK=[("🔙 بازگشت","a:home")]
 class Bot:
     def __init__(self,cfg,db):
         self.cfg=cfg; self.db=db; self.owner=int(cfg["admin_id"]); self.actor=self.owner; self.wizards={}
+        self.delivery=ThreadPoolExecutor(max_workers=1,thread_name_prefix="reports")
+        self.ack=ThreadPoolExecutor(max_workers=2,thread_name_prefix="ack")
+        self.inflight=None
         self.url="https://api.telegram.org/bot"+cfg["token"]+"/"
     @property
     def admin(self): return self.actor
@@ -275,6 +306,8 @@ class Bot:
                     self.db.execute("INSERT OR REPLACE INTO kv(k,v) VALUES('backup_last',?)",(str(int(time.time())),))
                     self.db.execute("UPDATE users SET blocked=0 WHERE id=?",(self.owner,))
                 self.wizards.clear()
+                # Discard completion bookkeeping for a pre-restore delivery.
+                self.inflight=None
             except sqlite3.Error: raise Invalid("فایل دیتابیس قابل بازیابی نیست.") from None
             finally: source.close()
     def backup_menu(self):
@@ -311,7 +344,7 @@ class Bot:
         if nav: rows.append(nav)
         self.send(self.admin,"👮 ادمین‌ها\nمدیر اصلی: "+str(self.owner)+"\nتعداد ادمین‌های اضافی: "+str(len(ids))+"\nهمه ادمین‌ها دسترسی کامل دارند؛ مدیر اصلی قابل حذف نیست.",rows+one(BACK))
     def tg(self,method,**kw):
-        r=http(self.url+method,"POST",kw,timeout=45 if method=="getUpdates" else 15)
+        r=http(self.url+method,"POST",kw,timeout=35 if method=="getUpdates" else 8)
         if not isinstance(r,dict) or not r.get("ok"): raise Fault(502)
         return r["result"]
     def send(self,uid,body,rows=None):
@@ -325,14 +358,29 @@ class Bot:
     def queue(self,uid,body):
         self.write("INSERT INTO outbox(uid,body) VALUES(?,?)",(uid,body))
     def drain(self):
+        # Only the main thread touches SQLite. One network delivery at a time
+        # runs independently of menus and polling.
         now=int(time.time())
-        for r in self.q("SELECT * FROM outbox WHERE next<=? ORDER BY id LIMIT 12",(now,)):
-            try: self.send(r["uid"],r["body"])
-            except Fault as e:
-                if e.status in (400,403) or r["attempts"]>=8: self.write("DELETE FROM outbox WHERE id=?",(r["id"],))
-                else: self.write("UPDATE outbox SET attempts=attempts+1,next=? WHERE id=?",(now+min(300,5*2**r["attempts"]),r["id"]))
-                if e.status==429: break
+        if self.inflight:
+            r,f=self.inflight
+            if not f.done(): return
+            self.inflight=None
+            try: f.result()
+            except Exception as e:
+                if isinstance(e,Fault) and e.status in (400,403) or r["attempts"]>=8:
+                    self.write("DELETE FROM outbox WHERE id=?",(r["id"],))
+                else:
+                    self.write("UPDATE outbox SET attempts=attempts+1,next=? WHERE id=?",(now+min(300,5*2**r["attempts"]),r["id"]))
             else: self.write("DELETE FROM outbox WHERE id=?",(r["id"],))
+        r=self.row("SELECT * FROM outbox WHERE next<=? ORDER BY id LIMIT 1",(now,))
+        if r:
+            self.inflight=(r,self.delivery.submit(self.send,r["uid"],r["body"]))
+    def delete_password_message(self,uid,message_id):
+        try: self.tg("deleteMessage",chat_id=uid,message_id=message_id)
+        except Fault: pass
+    def acknowledge(self,callback_id):
+        try: self.tg("answerCallbackQuery",callback_query_id=callback_id)
+        except Fault: pass
     def register(self,u):
         uid=u["id"]; un=u.get("username",""); name=u.get("first_name","")+" "+u.get("last_name","")
         with self.db:
@@ -536,8 +584,7 @@ class Bot:
         if step=="domain": return self.ask("login","نام کاربری پنل را وارد کنید.",base=w["base"],domain=domain(text))
         if step=="login": return self.ask("password","رمز عبور پنل را وارد کنید. تلاش می‌شود پیام رمز حذف شود.",base=w["base"],domain=w["domain"],login=text)
         if step=="password":
-            try: self.tg("deleteMessage",chat_id=uid,message_id=m["message_id"])
-            except Fault: pass
+            self.ack.submit(self.delete_password_message,uid,m["message_id"])
             s={k:w[k] for k in ("base","domain","login")}; s["password"]=text
             panel=Panel(s); panel.login(discover=True)
             self.write("INSERT INTO servers(base,api,domain,login,password) VALUES(?,?,?,?,?)",(s["base"],panel.base,s["domain"],s["login"],s["password"]))
@@ -589,8 +636,7 @@ class Bot:
         u=cb["from"] if cb else m["from"]; uid=u["id"]
         if uid!=m["chat"]["id"]: return
         if cb:
-            try: self.tg("answerCallbackQuery",callback_query_id=cb["id"])
-            except Fault: pass
+            self.ack.submit(self.acknowledge,cb["id"])
         self.register(u)
         if self.row("SELECT blocked FROM users WHERE id=?",(uid,))["blocked"] and not self.is_admin(uid):
             return self.send(uid,"دسترسی شما مسدود شده است.")
@@ -608,7 +654,7 @@ class Bot:
                 self.auto_backup()
                 self.drain()
                 queued=self.row("SELECT 1 FROM outbox WHERE next<=? LIMIT 1",(int(time.time()),))
-                updates=self.tg("getUpdates",offset=offset,timeout=1 if queued else 20,allowed_updates=["message","callback_query"])
+                updates=self.tg("getUpdates",offset=offset,timeout=1 if queued or self.inflight else 20,allowed_updates=["message","callback_query"])
                 for u in updates:
                     try: self.handle(u)
                     except Exception as e: log.warning("Update failed: %s",type(e).__name__)
