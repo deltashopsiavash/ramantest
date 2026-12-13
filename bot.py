@@ -210,8 +210,15 @@ class Bot:
             if cur.rowcount and uid!=self.admin:
                 self.db.execute("INSERT INTO outbox(uid,body) VALUES(?,?)",(self.admin,"👤 کاربر جدید وارد ربات شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+("@"+un if un else "ندارد")))
             self.db.execute("UPDATE users SET username=?,name=? WHERE id=?",(un,name.strip(),uid))
-    def home(self,uid):
-        rows=one([("🎁 اشتراک تست","trial")]+[(r["title"],"b:"+str(r["id"])) for r in self.q("SELECT * FROM buttons ORDER BY id")])
+    def home(self,uid,page=0):
+        page=max(0,page)
+        custom=self.q("SELECT * FROM buttons ORDER BY id LIMIT 20 OFFSET ?",(page*20,))
+        total=self.row("SELECT count(*) n FROM buttons")["n"]
+        rows=one([("🎁 اشتراک تست","trial")]+[(r["title"],"b:"+str(r["id"])) for r in custom])
+        nav=[]
+        if page: nav.append(("قبلی","h:"+str(page-1)))
+        if (page+1)*20<total: nav.append(("بعدی","h:"+str(page+1)))
+        if nav: rows.append(nav)
         if uid==self.admin: rows+=one([("⚙️ مدیریت","a:home")])
         self.send(uid,"به ربات خوش آمدید 🌱\nگزینه مورد نظر را انتخاب کنید.",rows)
     def admin_home(self):
@@ -227,8 +234,16 @@ class Bot:
         p=self.row("SELECT * FROM plans WHERE id=? AND active=1",(pid,))
         if not p: raise Invalid("پلن پیدا نشد.")
         self.send(self.admin,p["title"]+"\nحجم: "+size(p["bytes"])+"\nمدت: "+str(p["days"])+" روز\nسقف هر کاربر: "+str(p["cap"]),one([("✏️ نام","a:edit:"+str(pid)+":title"),("✏️ حجم","a:edit:"+str(pid)+":bytes"),("✏️ مدت","a:edit:"+str(pid)+":days"),("✏️ محدودیت","a:edit:"+str(pid)+":cap"),("🗑 حذف","a:delplan:"+str(pid)),("🔙 بازگشت","a:plans")]))
-    def buttons(self):
-        self.send(self.admin,"مدیریت دکمه‌ها؛ دکمه‌های سفارشی متن دلخواه نمایش می‌دهند.",one([("➕ افزودن دکمه","a:addbutton")]+[("🗑 "+r["title"],"a:delbutton:"+str(r["id"])) for r in self.q("SELECT * FROM buttons ORDER BY id")]+BACK))
+    def buttons(self,page=0):
+        page=max(0,page)
+        custom=self.q("SELECT * FROM buttons ORDER BY id LIMIT 20 OFFSET ?",(page*20,))
+        total=self.row("SELECT count(*) n FROM buttons")["n"]
+        rows=one([("➕ افزودن دکمه","a:addbutton")]+[("🗑 "+r["title"],"a:delbutton:"+str(r["id"])) for r in custom])
+        nav=[]
+        if page: nav.append(("قبلی","a:buttons:"+str(page-1)))
+        if (page+1)*20<total: nav.append(("بعدی","a:buttons:"+str(page+1)))
+        if nav: rows.append(nav)
+        self.send(self.admin,"مدیریت دکمه‌ها؛ دکمه‌های سفارشی متن دلخواه نمایش می‌دهند.",rows+one(BACK))
     def users(self,page):
         page=max(0,page)
         rows=self.q("SELECT * FROM users ORDER BY id LIMIT 12 OFFSET ?",(page*12,))
@@ -273,6 +288,7 @@ class Bot:
         self.send(uid,"✅ اشتراک تست شما آماده است\nنام: "+c["remark"]+"\nحجم: "+size(p["data_limit"])+"\nلینک اشتراک:\n"+link)
     def callback(self,uid,data):
         if data=="home": self.wizard=None if uid==self.admin else self.wizard; return self.home(uid)
+        if data.startswith("h:"): return self.home(uid,int(data.split(":")[1]))
         if data=="trial": return self.trial(uid)
         if data.startswith("claim:"): return self.claim(uid,int(data.split(":")[1]))
         if data.startswith("b:"):
@@ -285,7 +301,7 @@ class Bot:
         if action=="home": return self.admin_home()
         if action=="servers": return self.servers()
         if action=="plans": return self.plans()
-        if action=="buttons": return self.buttons()
+        if action=="buttons": return self.buttons(int(a[2]) if len(a)>2 else 0)
         if action=="users": return self.users(int(a[2]))
         if action=="user": return self.user(int(a[2]))
         if action=="plan": return self.plan(int(a[2]))
