@@ -51,3 +51,7 @@ Management → Server settings → Registered servers → select a server: chang
 ## v1.1.4 — group picker
 
 When creating a plan, select one or more authorized groups using Telegram inline buttons. Selections are shown with a check mark and persist across pages; Select all, Clear and Confirm controls are available. No manual group ID entry is required. Old or unauthorized callbacks cannot change the active selection.
+
+## v1.1.6 — subscription delivery
+
+Absolute subscription URLs from the panel are preserved verbatim (scheme, hostname, port, path, signed token and query). The configured subscription domain and optional port are used only for relative API links. PasarGuard can generate a different signed token for the same user at different times, so a later dashboard link need not be byte-for-byte identical. The bot generates a PNG QR code locally from the exact delivered URL, sends it as a Telegram photo with subscription information and a native copy-text button (Telegram limit 256 characters). Longer links remain copyable as code text. If photo delivery fails, the text and copy button are sent instead. Legacy completed claims are refreshed from the panel on re-request after verifying the account identity, without creating an additional trial or consuming quota; refreshed links are saved. The installer automatically installs qrcode and Pillow.
