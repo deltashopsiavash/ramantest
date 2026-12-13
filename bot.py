@@ -12,7 +12,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.6"
+VERSION = "1.1.7"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
@@ -295,6 +295,14 @@ def migrate(d):
         if name not in cols: d.execute("ALTER TABLE servers ADD COLUMN "+name+" "+definition)
     if "link_verified" not in {r[1] for r in d.execute("PRAGMA table_info(claims)")}:
         d.execute("ALTER TABLE claims ADD COLUMN link_verified INTEGER NOT NULL DEFAULT 0")
+    cols={r[1] for r in d.execute("PRAGMA table_info(outbox)")}
+    if "kind" not in cols:
+        d.execute("ALTER TABLE outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'message'")
+        # Existing reports were stored alongside ordinary broadcasts.
+        d.execute("UPDATE outbox SET kind='report' WHERE body LIKE '👤 کاربر جدید%' OR body LIKE '🎁 اشتراک تست%' OR body LIKE '⚠️%'")
+    if "last_error" not in cols:
+        d.execute("ALTER TABLE outbox ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+    d.execute("CREATE INDEX IF NOT EXISTS outbox_ready ON outbox(kind,next,id)")
     d.commit()
 
 def open_db(path):
@@ -337,9 +345,10 @@ BACK=[("🔙 بازگشت","a:home")]
 class Bot:
     def __init__(self,cfg,db):
         self.cfg=cfg; self.db=db; self.owner=int(cfg["admin_id"]); self.actor=self.owner; self.wizards={}
-        self.delivery=ThreadPoolExecutor(max_workers=1,thread_name_prefix="reports")
+        self.delivery=ThreadPoolExecutor(max_workers=1,thread_name_prefix="messages")
+        self.report_workers=ThreadPoolExecutor(max_workers=4,thread_name_prefix="reports")
         self.ack=ThreadPoolExecutor(max_workers=2,thread_name_prefix="ack")
-        self.inflight=None
+        self.inflight={}
         self.panel_workers=ThreadPoolExecutor(max_workers=4,thread_name_prefix="panel")
         self.pending_logins={}
         self.url="https://api.telegram.org/bot"+cfg["token"]+"/"
@@ -361,7 +370,7 @@ class Bot:
     def put(self,k,v):
         self.write("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",(k,str(v)))
     def report(self,body):
-        self.db.executemany("INSERT INTO outbox(uid,body) VALUES(?,?)",[(uid,body) for uid in self.admin_ids()])
+        self.db.executemany("INSERT INTO outbox(uid,body,kind) VALUES(?,?,'report')",[(uid,body) for uid in self.admin_ids()])
     def cipher(self):
         key=hashlib.sha256(b"raman-backup-v1\0"+self.cfg["token"].encode()).digest()
         return Fernet(base64.urlsafe_b64encode(key))
@@ -427,7 +436,8 @@ class Bot:
                     self.db.execute("UPDATE users SET blocked=0 WHERE id=?",(self.owner,))
                 self.wizards.clear()
                 # Discard completion bookkeeping for a pre-restore delivery.
-                self.inflight=None
+                for _,future in self.inflight.values(): future.cancel()
+                self.inflight.clear()
                 self.pending_logins.clear()
             except sqlite3.Error: raise Invalid("فایل دیتابیس قابل بازیابی نیست.") from None
             finally: source.close()
@@ -512,23 +522,60 @@ class Bot:
     def queue(self,uid,body):
         self.write("INSERT INTO outbox(uid,body) VALUES(?,?)",(uid,body))
     def drain(self):
-        # Only the main thread touches SQLite. One network delivery at a time
-        # runs independently of menus and polling.
+        # SQLite belongs to the polling thread. Reports and broadcasts have
+        # separate bounded workers so a broadcast never blocks admin reports.
         now=int(time.time())
-        if self.inflight:
-            r,f=self.inflight
-            if not f.done(): return
-            self.inflight=None
+        for key,(r,f) in list(self.inflight.items()):
+            if not f.done(): continue
+            self.inflight.pop(key,None)
+            if not self.row("SELECT 1 FROM outbox WHERE id=?",(r["id"],)): continue
+            is_report=r["kind"]=="report"
+            if is_report and not self.is_admin(r["uid"]):
+                self.write("DELETE FROM outbox WHERE id=?",(r["id"],))
+                continue
             try: f.result()
             except Exception as e:
-                if isinstance(e,Fault) and e.status in (400,403) or r["attempts"]>=8:
+                status=e.status if isinstance(e,Fault) else 0
+                error="HTTP "+str(status) if status else "network error"
+                log.warning("Outbox delivery failed kind=%s uid=%s attempt=%s status=%s",r["kind"],r["uid"],r["attempts"]+1,error)
+                if not is_report and (status in (400,403) or r["attempts"]>=8):
                     self.write("DELETE FROM outbox WHERE id=?",(r["id"],))
                 else:
-                    self.write("UPDATE outbox SET attempts=attempts+1,next=? WHERE id=?",(now+min(300,5*2**r["attempts"]),r["id"]))
-            else: self.write("DELETE FROM outbox WHERE id=?",(r["id"],))
-        r=self.row("SELECT * FROM outbox WHERE next<=? ORDER BY id LIMIT 1",(now,))
-        if r:
-            self.inflight=(r,self.delivery.submit(self.send,r["uid"],r["body"]))
+                    delay=min(3600 if is_report else 300,5*2**min(r["attempts"],10))
+                    if is_report and status in (400,403): delay=max(300,delay)
+                    with self.db:
+                        self.db.execute("UPDATE outbox SET attempts=attempts+1,next=?,last_error=? WHERE id=?",(now+delay,error,r["id"]))
+                        if is_report:
+                            self.db.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",("report_error:"+str(r["uid"]),error))
+            else:
+                with self.db:
+                    self.db.execute("DELETE FROM outbox WHERE id=?",(r["id"],))
+                    if is_report:
+                        self.db.executemany("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",[("report_last:"+str(r["uid"]),str(now)),("report_error:"+str(r["uid"]),"")])
+                if is_report: log.info("Admin report delivered uid=%s",r["uid"])
+        # One outstanding report per admin, up to four admins in parallel.
+        slots=4-sum(key[0]=="report" for key in self.inflight)
+        if slots>0:
+            admins=set(self.admin_ids())
+            for r in self.q("SELECT o.* FROM outbox o JOIN (SELECT uid,min(id) id FROM outbox WHERE kind='report' AND next<=? GROUP BY uid) ready ON o.id=ready.id ORDER BY o.id",(now,)):
+                if r["uid"] not in admins:
+                    self.write("DELETE FROM outbox WHERE id=?",(r["id"],))
+                    continue
+                key=("report",r["uid"])
+                if key in self.inflight: continue
+                self.inflight[key]=(r,self.report_workers.submit(self.send,r["uid"],r["body"]))
+                slots-=1
+                if slots<=0: break
+        key=("message",0)
+        if key not in self.inflight:
+            r=self.row("SELECT * FROM outbox WHERE kind='message' AND next<=? ORDER BY id LIMIT 1",(now,))
+            if r: self.inflight[key]=(r,self.delivery.submit(self.send,r["uid"],r["body"]))
+    def reports_menu(self,uid):
+        n=self.row("SELECT count(*) n FROM outbox WHERE kind='report' AND uid=?",(uid,))["n"]
+        last=self.get("report_last:"+str(uid))
+        when=datetime.fromtimestamp(int(last),timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if last else "هنوز ثبت نشده"
+        err=self.get("report_error:"+str(uid)) or "ندارد"
+        self.send(uid,"📊 گزارش مدیر\nوضعیت: فعال ✅\nگزارش‌های در صف شما: "+str(n)+"\nآخرین ارسال موفق: "+when+"\nآخرین خطای ارسال: "+err,one([("🔔 ارسال گزارش آزمایشی","a:reporttest"),("🔄 تلاش مجدد گزارش‌های معوق","a:reportretry"),("🔙 بازگشت","a:home")]))
     def start_edit_login(self,uid,s):
         r=self.server_row(s["edit_id"])
         if r["revision"]!=s["revision"]: raise Invalid("تنظیمات سرور تغییر کرده؛ دوباره وارد منو شوید.")
@@ -604,7 +651,7 @@ class Bot:
         self.send(uid,self.get("welcome","به ربات خوش آمدید 🌱\nگزینه مورد نظر را انتخاب کنید."),rows)
     def admin_home(self):
         self.wizard=None
-        self.send(self.admin,"⚙️ پنل مدیریت",one([("🖥 تنظیمات سرور","a:servers"),("🔘 مدیریت دکمه‌ها","a:buttons"),("👥 کاربران","a:users:0"),("📢 پیام همگانی","a:broadcast"),("💾 بکاپ","a:backup"),("👮 ادمین","a:admins"),("🔙 منوی اصلی","home")]))
+        self.send(self.admin,"⚙️ پنل مدیریت",one([("🖥 تنظیمات سرور","a:servers"),("🔘 مدیریت دکمه‌ها","a:buttons"),("👥 کاربران","a:users:0"),("📢 پیام همگانی","a:broadcast"),("📊 گزارش مدیر","a:reports"),("💾 بکاپ","a:backup"),("👮 ادمین","a:admins"),("🔙 منوی اصلی","home")]))
     def servers(self):
         self.wizard=None
         self.send(self.admin,"تنظیمات سرور",one([("➕ افزودن سرور","a:addserver"),("➕ افزودن پلن","a:addplan"),("📋 پلن‌های اضافه‌شده","a:plans"),("🔄 ریست تمامی کاربران","a:resetall"),("🖥 سرورهای ثبت‌شده","a:serverlist"),BACK[0]]))
@@ -693,7 +740,9 @@ class Bot:
             return self.send(uid,"صدور تست کامل نشد. لطفاً بعداً دوباره همین پلن را انتخاب کنید.")
         with self.db:
             self.db.execute("UPDATE claims SET status='done',link=?,link_verified=1 WHERE id=?",(link,c["id"]))
-            self.report("🎁 اشتراک تست صادر شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+(self.row("SELECT username FROM users WHERE id=?",(uid,))["username"] or "ندارد")+"\nریمارک: "+c["remark"]+"\nپلن: "+c["title"]+"\nحجم: "+size(p["data_limit"]))
+            username=self.row("SELECT username FROM users WHERE id=?",(uid,))["username"]
+            self.report("🎁 اشتراک تست جدید صادر شد\nآیدی عددی: "+str(uid)+"\nنام کاربری: "+("@"+username if username else "ندارد")+"\nریمارک: "+c["remark"]+"\nپلن: "+c["title"]+"\nحجم: "+size(p["data_limit"])+"\nانقضا (UTC): "+datetime.fromtimestamp(p["expire"],timezone.utc).strftime("%Y-%m-%d %H:%M"))
+        self.drain()
         return self.send_trial(uid,c,link)
     def group_picker(self,uid,w,refresh=False):
         groups=w["options"]; selected=w["selected"]; page=w["page"]; nonce=w["nonce"]
@@ -763,6 +812,15 @@ class Bot:
         if action=="g": return self.group_callback(uid,a)
         self.wizard=None
         if action=="home": return self.admin_home()
+        if action=="reports": return self.reports_menu(uid)
+        if action=="reporttest":
+            self.write("INSERT INTO outbox(uid,body,kind) VALUES(?,?,'report')",(uid,"🔔 گزارش آزمایشی مدیر\nسامانه گزارش فعال است."))
+            self.drain()
+            return self.reports_menu(uid)
+        if action=="reportretry":
+            self.write("UPDATE outbox SET next=0 WHERE kind='report' AND uid=?",(uid,))
+            self.drain()
+            return self.reports_menu(uid)
         if action=="backup": return self.backup_menu()
         if action=="backupauto": return self.ask("backupauto","فاصله بکاپ خودکار به دقیقه؟ 120 یعنی هر دو ساعت؛ 0 برای غیرفعال کردن.")
         if action=="backupnow":
@@ -855,6 +913,9 @@ class Bot:
         self.actor=uid
         text=m.get("text","").strip()
         if text in ("/start","/cancel"):
+            if text=="/start" and self.is_admin(uid):
+                self.write("UPDATE outbox SET next=0 WHERE kind='report' AND uid=?",(uid,))
+                self.drain()
             self.wizard=None
             return self.home(uid)
         if not self.is_admin(uid) or not self.wizard: return self.home(uid)
@@ -977,6 +1038,7 @@ class Bot:
         if cb:
             self.ack.submit(self.acknowledge,cb["id"])
         self.register(u)
+        self.drain()
         if self.row("SELECT blocked FROM users WHERE id=?",(uid,))["blocked"] and not self.is_admin(uid):
             return self.send(uid,"دسترسی شما مسدود شده است.")
         try:
