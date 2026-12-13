@@ -254,6 +254,8 @@ class TrialTests(unittest.TestCase):
         link="https://sub.example.org:8000/sub/signed.token?q=x%2Fy&v=1"
         self.assertEqual(bot.sub_link(link,"override.example.org"),link)
         self.assertEqual(bot.sub_link("/sub/signed.token?q=x%2Fy&v=1","sub.example.org"),"https://sub.example.org/sub/signed.token?q=x%2Fy&v=1")
+        self.assertEqual(bot.domain("sub.example.org:8000"),"sub.example.org:8000")
+        self.assertEqual(bot.sub_link("/sub/test","sub.example.org:8000"),"https://sub.example.org:8000/sub/test")
         self.assertEqual(bot.copy_markup(link)["inline_keyboard"][0][0]["copy_text"]["text"],link)
         self.assertIsNone(bot.copy_markup("x"*257))
         self.assertTrue(bot.qr_png(link).startswith(b"\x89PNG\r\n\x1a\n"))
