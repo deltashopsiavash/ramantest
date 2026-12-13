@@ -11,7 +11,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.4"
+VERSION = "1.1.5"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
 ROOT = os.environ.get("RAMAN_DATA", "/var/lib/ramantest")
@@ -923,7 +923,12 @@ class Bot:
         except Fault as e: self.send(uid,"خطای ارتباط: "+str(e)+"؛ دوباره تلاش کنید.")
     def run(self):
         self.tg("deleteWebhook",drop_pending_updates=False)
-        log.info("Bot started version %s",VERSION)
+        log.info("Bot started version %s (PID %s)",VERSION,os.getpid())
+        # Written only after successful Telegram initialization.
+        with open(__file__,"rb") as f: digest=hashlib.sha256(f.read()).hexdigest()
+        ready=os.path.join(ROOT,"running.json")
+        with open(ready+".tmp","w") as f: json.dump({"pid":os.getpid(),"version":VERSION,"sha256":digest},f)
+        os.replace(ready+".tmp",ready)
         r=self.row("SELECT v FROM kv WHERE k='offset'"); offset=int(r["v"]) if r else 0
         while True:
             try:
