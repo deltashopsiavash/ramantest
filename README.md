@@ -1,6 +1,6 @@
 # Raman Test Bot
 
-Independent Persian Telegram bot for issuing free trial accounts on PasarGuard. Python standard library, SQLite, systemd. Ubuntu 22.04/24.04 recommended.
+Independent Persian Telegram bot for issuing free trial accounts on PasarGuard. Python, cryptography, SQLite, systemd. Ubuntu 22.04/24.04 recommended.
 
 ## Install
 
@@ -28,3 +28,12 @@ journalctl -u ramantest -n 50 --no-pager
 ```
 
 Live verification requires a valid Telegram token, reachable PasarGuard panel and actual subscription domain. No live credentials are included in this repository.
+
+## v1.1.0
+
+- Management → Backup: configure minutes (120 = two hours, 0 = off), send a manual backup immediately, or upload a .raman file after selecting Restore. Scheduled files are sent to every administrator who has started the bot.
+- Backups are authenticated and encrypted with a key derived from the current bot token. Keep the token securely; restoring with a different token is not supported. The snapshot contains the entire local SQLite database (including panel login credentials, user and trial records, buttons, welcome text, extra admins and backup schedule). It does not include the bot token, server OS, or remote panel database. Restore preserves the current Telegram polling offset, drops old queued messages to prevent replay, and saves a private local pre-restore snapshot. Restoring an older backup can restore earlier quota and admin settings; remote panel accounts remain unchanged. The Bot API download limit restricts the encrypted file to 19 MiB; source SQLite file limit is 13 MiB. Keep backup files private.
+- Management → Buttons → Edit start text. The new welcome applies to all users.
+- Management → Admin: add/remove by numeric Telegram user ID; every added admin has full management rights and receives reports. The installation owner cannot be removed, to prevent lockout. Only appoint trusted admins. Each admin has a separate input session.
+- New remarks are random five-digit numbers from 10000 through 99999, with collision checks against existing local and remote accounts. Existing accounts keep their names. There are only 90,000 possible globally reserved local numeric remarks.
+- Update installs the cryptography dependency automatically. Existing data are migrated by creating the new admins table without deleting old data.
