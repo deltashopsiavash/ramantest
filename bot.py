@@ -223,6 +223,8 @@ class Bot:
         self.delivery=ThreadPoolExecutor(max_workers=1,thread_name_prefix="reports")
         self.ack=ThreadPoolExecutor(max_workers=2,thread_name_prefix="ack")
         self.inflight=None
+        self.panel_workers=ThreadPoolExecutor(max_workers=4,thread_name_prefix="panel")
+        self.pending_logins={}
         self.url="https://api.telegram.org/bot"+cfg["token"]+"/"
     @property
     def admin(self): return self.actor
@@ -308,6 +310,7 @@ class Bot:
                 self.wizards.clear()
                 # Discard completion bookkeeping for a pre-restore delivery.
                 self.inflight=None
+                self.pending_logins.clear()
             except sqlite3.Error: raise Invalid("فایل دیتابیس قابل بازیابی نیست.") from None
             finally: source.close()
     def backup_menu(self):
@@ -375,6 +378,30 @@ class Bot:
         r=self.row("SELECT * FROM outbox WHERE next<=? ORDER BY id LIMIT 1",(now,))
         if r:
             self.inflight=(r,self.delivery.submit(self.send,r["uid"],r["body"]))
+    def login_panel(self,s):
+        panel=Panel(s)
+        panel.login(discover=True)
+        return panel.base
+    def finish_logins(self):
+        for uid,(wizard,s,future) in list(self.pending_logins.items()):
+            if not future.done(): continue
+            self.pending_logins.pop(uid,None)
+            if not self.is_admin(uid) or self.wizards.get(uid) is not wizard: continue
+            self.actor=uid
+            try:
+                base=future.result()
+            except Fault as e:
+                if e.status in (401,403):
+                    self.send(uid,"ورود پنل رد شد؛ نام کاربری یا رمز عبور را بررسی کنید. رمز را دوباره بفرستید یا لغو کنید.")
+                else:
+                    self.send(uid,"خطای ارتباط: "+str(e)+"\nرمز را دوباره بفرستید یا برای تغییر آدرس، لغو کنید.")
+            except Exception:
+                self.send(uid,"خطای بررسی پنل؛ دوباره تلاش کنید.")
+            else:
+                self.write("INSERT INTO servers(base,api,domain,login,password) VALUES(?,?,?,?,?)",(s["base"],base,s["domain"],s["login"],s["password"]))
+                self.wizard=None
+                self.send(uid,"✅ سرور ثبت شد و ورود API تأیید شد.")
+                self.servers()
     def delete_password_message(self,uid,message_id):
         try: self.tg("deleteMessage",chat_id=uid,message_id=message_id)
         except Fault: pass
@@ -586,9 +613,10 @@ class Bot:
         if step=="password":
             self.ack.submit(self.delete_password_message,uid,m["message_id"])
             s={k:w[k] for k in ("base","domain","login")}; s["password"]=text
-            panel=Panel(s); panel.login(discover=True)
-            self.write("INSERT INTO servers(base,api,domain,login,password) VALUES(?,?,?,?,?)",(s["base"],panel.base,s["domain"],s["login"],s["password"]))
-            self.wizard=None; self.send(uid,"✅ سرور ثبت شد و ورود API تأیید شد."); return self.servers()
+            if uid in self.pending_logins:
+                return self.send(uid,"بررسی قبلی هنوز در حال انجام است.")
+            self.pending_logins[uid]=(w,s,self.panel_workers.submit(self.login_panel,s))
+            return self.send(uid,"🔄 در حال بررسی اتصال به پنل...",one([("❌ لغو","a:home")]))
         if step=="groups":
             try: ids=list(dict.fromkeys(int(x.strip()) for x in text.replace("،",",").split(",")))
             except ValueError: raise Invalid("آیدی گروه‌ها را با کاما جدا کنید.")
@@ -651,10 +679,11 @@ class Bot:
         r=self.row("SELECT v FROM kv WHERE k='offset'"); offset=int(r["v"]) if r else 0
         while True:
             try:
+                self.finish_logins()
                 self.auto_backup()
                 self.drain()
                 queued=self.row("SELECT 1 FROM outbox WHERE next<=? LIMIT 1",(int(time.time()),))
-                updates=self.tg("getUpdates",offset=offset,timeout=1 if queued or self.inflight else 20,allowed_updates=["message","callback_query"])
+                updates=self.tg("getUpdates",offset=offset,timeout=1 if queued or self.inflight or self.pending_logins else 20,allowed_updates=["message","callback_query"])
                 for u in updates:
                     try: self.handle(u)
                     except Exception as e: log.warning("Update failed: %s",type(e).__name__)
