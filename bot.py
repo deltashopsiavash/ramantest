@@ -14,7 +14,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.1.8"
+VERSION = "1.1.9"
 DEFAULT_QUOTA_WARNING = "سهمیه شما به اتمام رسیده و شما قادر به دریافت تست نمیباشید"
 BACKUP_LIMIT = 19 * 1024 * 1024
 BACKUP_MAGIC = b"RAMAN-BACKUP-1\n"
@@ -970,10 +970,15 @@ class Bot:
     def message(self,uid,m):
         self.actor=uid
         text=m.get("text","").strip()
-        if text in ("/start","/cancel"):
-            if text=="/start" and self.is_admin(uid):
+        if text=="/start" or text.startswith("/start "):
+            # An explicit start is a new menu, not navigation in the old one.
+            self.menu_messages.pop(uid,None)
+            self.wizard=None
+            if self.is_admin(uid):
                 self.write("UPDATE outbox SET next=0 WHERE kind='report' AND uid=?",(uid,))
                 self.drain()
+            return self.home(uid)
+        if text=="/cancel":
             self.wizard=None
             return self.home(uid)
         if not self.is_admin(uid) or not self.wizard: return self.home(uid)
@@ -1099,6 +1104,8 @@ class Bot:
         if uid!=m["chat"]["id"]: return
         if cb and m.get("text") is not None and m.get("message_id"):
             self.menu_messages[uid]=m["message_id"]
+        if not cb and (m.get("text","").strip()=="/start" or m.get("text","").strip().startswith("/start ")):
+            self.menu_messages.pop(uid,None)
         with self.menu_context(uid,cb["id"] if cb else None):
             try:
                 self.register(u)
