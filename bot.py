@@ -768,7 +768,7 @@ class Bot:
         if not r: raise Invalid("کاربر پیدا نشد.")
         used=self.row("SELECT count(*) n FROM claims WHERE uid=? AND status='done' AND epoch=?",(uid,r["epoch"]))["n"]
         cap=r["allowance"]; cap="طبق پلن" if cap is None else ("نامحدود" if cap==-1 else str(cap))
-        text="آیدی: "+str(uid)+"\nنام: "+r["name"]+"\nنام کاربری: "+(r["username"] or "ندارد")+"\nوضعیت: "+("مسدود" if r["blocked"] else "فعال")+"\nتست‌های دوره فعلی: "+str(used)+"\nسقف اختصاصی هر پلن: "+cap
+        text="آیدی: "+str(uid)+"\nنام: "+(r["name"] or "ندارد")+"\nنام کاربری: "+(r["username"] or "ندارد")+"\nوضعیت: "+("مسدود" if r["blocked"] else "فعال")+"\nتست‌های دوره فعلی: "+str(used)+"\nسقف اختصاصی هر پلن: "+cap
         s=str(uid)
         self.send(self.admin,text,one([("🔓 آنبلاک (رفع مسدودی)","a:unblock:"+s) if r["blocked"] else ("🚫 بلاک کاربر","a:block:"+s),("💬 پیام خصوصی","a:pm:"+s),("🔄 ریست تست","a:resetuser:"+s),("➕ محدودیت اختصاصی","a:allow:"+s),("🔙 کاربران","a:users:0")]))
     def ask(self,step,prompt,**data):
