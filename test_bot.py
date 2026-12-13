@@ -382,4 +382,15 @@ class TrialTests(unittest.TestCase):
             with self.assertRaises(bot.Invalid): b.message(99,{"text":"x"*201})
             self.assertEqual(b.get("quota_warning"),"⚠️ سهمیه تست تمام شد.")
 
+    def test_explicit_start_creates_new_menu_and_callbacks_edit_it(self):
+        b=bot.Bot({"admin_id":99,"token":"123:abc"},self.d)
+        b.menu_messages[99]=40
+        with patch.object(b,"tg",side_effect=[{"message_id":51},{"message_id":52},{"message_id":52}]) as tg,patch.object(b,"drain"),patch.object(b.ack,"submit"):
+            for i,text in enumerate(("/start","/start payload")):
+                b.handle({"message":{"message_id":60+i,"from":{"id":99},"text":text,"chat":{"id":99,"type":"private"}}})
+            self.assertEqual(b.menu_messages[99],52)
+            b.handle({"callback_query":{"id":"cb","from":{"id":99},"data":"a:home","message":{"message_id":52,"text":"menu","chat":{"id":99,"type":"private"}}}})
+            self.assertEqual([x.args[0] for x in tg.call_args_list],["sendMessage","sendMessage","editMessageText"])
+            self.assertEqual(tg.call_args.kwargs["message_id"],52)
+
 if __name__=="__main__": unittest.main()
