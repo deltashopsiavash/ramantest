@@ -139,12 +139,15 @@ def ip_base(value):
     return "http://%s:%s" % (ip, port)
 
 def domain(value):
-    s = value.strip().lower().rstrip(".")
-    try: s = s.encode("idna").decode("ascii")
+    s=value.strip().lower()
+    host,sep,port=s.partition(":")
+    if sep and (not re.fullmatch(r"[0-9]{1,5}",port) or not 1<=int(port)<=65535):
+        raise Invalid("پورت دامنه ساب معتبر نیست.")
+    try: host=host.rstrip(".").encode("idna").decode("ascii")
     except UnicodeError: raise Invalid("دامنه معتبر نیست.")
-    if len(s)>253 or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",s):
-        raise Invalid("فقط دامنه بدون پورت و بدون https:// وارد کنید.")
-    return s
+    if len(host)>253 or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",host):
+        raise Invalid("دامنه ساب را بدون https:// و مسیر وارد کنید؛ پورت اختیاری است.")
+    return host+(":"+port if sep else "")
 
 def volume(value):
     try:
@@ -793,7 +796,7 @@ class Bot:
         if action=="serveredit":
             r=self.server_row(int(a[2]))
             field=a[3]
-            prompts={"base":"IP و پورت جدید را بدون /dashboard وارد کنید. گروه‌های پنل جدید باید با پلن‌های فعلی سازگار باشند.","domain":"دامنه جدید لینک ساب را بدون پورت وارد کنید؛ فقط لینک‌های بعدی تغییر می‌کنند.","login":"نام کاربری جدید پنل را وارد کنید؛ سپس رمز حساب را وارد خواهید کرد.","password":"رمز عبور جدید پنل را وارد کنید."}
+            prompts={"base":"IP و پورت جدید را بدون /dashboard وارد کنید. گروه‌های پنل جدید باید با پلن‌های فعلی سازگار باشند.","domain":"دامنه ساب را با پورت اختیاری وارد کنید. فقط اگر API لینک نسبی بدهد از آن استفاده می‌شود.","login":"نام کاربری جدید پنل را وارد کنید؛ سپس رمز حساب را وارد خواهید کرد.","password":"رمز عبور جدید پنل را وارد کنید."}
             if field not in prompts: raise Invalid("فیلد نامعتبر.")
             return self.ask("serveredit",prompts[field],sid=r["id"],revision=r["revision"],field=field)
         if action=="servertoggle":
@@ -905,7 +908,7 @@ class Bot:
         if step=="edit_password":
             self.ack.submit(self.delete_password_message,uid,m["message_id"])
             return self.start_edit_login(uid,{**w["server"],"password":text})
-        if step=="ip": return self.ask("domain","دامنه لینک ساب را بدون پورت و بدون https:// وارد کنید.",base=ip_base(text))
+        if step=="ip": return self.ask("domain","دامنه لینک ساب را بدون https:// وارد کنید؛ پورت اختیاری است. فقط برای لینک نسبی API استفاده می‌شود.",base=ip_base(text))
         if step=="domain": return self.ask("login","نام کاربری پنل را وارد کنید.",base=w["base"],domain=domain(text))
         if step=="login": return self.ask("password","رمز عبور پنل را وارد کنید. تلاش می‌شود پیام رمز حذف شود.",base=w["base"],domain=w["domain"],login=text)
         if step=="tls_confirm":
